@@ -1,7 +1,8 @@
 import { AboutSlint, ListView, Palette, ScrollView, TextEdit } from "std-widgets.slint";
-import { ReaderColors, ToolButton, Entry, ToolbarDivider, FileMark } from "controls.slint";
+import { ReaderColors, ToolButton, ToolbarGroup, ToolbarIcon, MenuAction, Entry, ToolbarDivider, FileMark } from "controls.slint";
 import { AnnotationBar } from "annotations.slint";
 import { DocumentScrollbar } from "scrollbar.slint";
+import { PrintPanel } from "print_panel.slint";
 
 export struct PageSlot {
     page: int,
@@ -44,7 +45,10 @@ export component MainWindow inherits Window {
     in property <string> zoom-label: "100%";
     in property <float> zoom-percent: 100;
     in property <float> scroll-progress;
+    in property <float> document-scroll-x;
+    in property <float> document-scroll-y;
     in property <float> scroll-visible-fraction: 1;
+    in property <string> pdf-renderer: "pdfium";
     in property <string> status-text;
     in property <bool> document-open;
     in property <bool> document-loading;
@@ -62,6 +66,19 @@ export component MainWindow inherits Window {
     in property <bool> fullscreen;
     in property <bool> controls-visible;
     in property <bool> print-available;
+    in property <bool> print-open;
+    in property <bool> print-busy;
+    in property <string> print-document;
+    in property <string> print-status;
+    in property <[string]> print-printers;
+    in property <image> print-preview;
+    in property <string> print-preview-error;
+    in property <int> print-page;
+    in property <int> print-page-count;
+    callback close-print();
+    callback step-print-preview(int);
+    callback submit-print(string, string, string);
+    changed print-open => { if (!root.print-open) { keyboard.focus(); } }
     in property <bool> search-open;
     in property <string> search-text;
     in property <string> search-status;
@@ -90,6 +107,7 @@ export component MainWindow inherits Window {
     callback pen-color(string);
     callback pen-width(float);
     callback wheel(float, float, bool);
+    callback document-wheel(float, float, bool);
     callback scroll-to(float);
     callback page-pointer(int, string, float, float);
     callback viewport-changed(float, float);
@@ -100,11 +118,11 @@ export component MainWindow inherits Window {
     property <bool> annotating;
     property <bool> document-ready: root.page-count > 0;
     property <bool> showing-sidebar: root.document-ready && root.sidebar-open && !root.fullscreen;
-    property <bool> modal-open: root.password-requested || root.input-request != "";
+    property <bool> modal-open: root.print-open || root.password-requested || root.input-request != "";
     property <bool> text-prompt: root.input-request != "message" && root.input-request != "metadata" && root.input-request != "confirm";
     property <bool> drawing: root.annotation-tool != "" && root.annotation-tool != "select";
-    property <length> tab-strip-height: 47px;
-    property <length> toolbar-height: 48px;
+    property <length> tab-strip-height: 54px;
+    property <length> toolbar-height: 52px;
     property <length> toolbar-bottom: root.tab-strip-height + root.toolbar-height;
     property <length> header-height: root.fullscreen ? 0px : !root.document-open ? root.tab-strip-height
         : root.toolbar-bottom + (root.annotating ? 86px : 0px);
@@ -126,7 +144,7 @@ export component MainWindow inherits Window {
         + root.pages[root.pages.length - 1].width - root.pages[0].x <= root.viewport-width;
     property <length> context-x;
     property <length> context-y;
-    property <length> tab-step: 162px;
+    property <length> tab-step: 180px;
     property <bool> tab-overflow: root.tabs.length * root.tab-step > tabs-strip.width;
     property <{ w: length, count: int }> tab-viewport: { w: tabs-strip.width, count: root.tabs.length };
 
@@ -161,6 +179,7 @@ export component MainWindow inherits Window {
     }
 
     function cancel-modal() {
+        if (root.print-open) { root.close-print(); return; }
         root.command(root.password-requested ? "cancel-password" : "input-cancel");
     }
 
@@ -491,13 +510,13 @@ export component MainWindow inherits Window {
                     scroll-event(event) => {
                         if (!root.document-open) { return reject; }
                         root.reveal();
-                        root.wheel(event.delta-x / 1px, event.delta-y / 1px, event.modifiers.control);
+                        root.document-wheel(event.delta-x / 1px, event.delta-y / 1px, event.modifiers.control);
                         return accept;
                     }
 
                     for slot in root.pages: Rectangle {
-                        x: slot.x * 1px;
-                        y: slot.y * 1px;
+                        x: (slot.x - root.document-scroll-x) * 1px;
+                        y: (slot.y - root.document-scroll-y) * 1px;
                         width: slot.width * 1px;
                         height: slot.height * 1px;
                         background: #ffffff;
@@ -507,13 +526,13 @@ export component MainWindow inherits Window {
                             width: parent.width + 2px;
                             height: parent.height + 2px;
                             border-width: 1px;
-                            border-color: ReaderColors.border;
+                            border-color: ReaderColors.page-edge;
                         }
                     }
 
                     for tile in root.tiles: Rectangle {
-                        x: tile.x * 1px;
-                        y: tile.y * 1px;
+                        x: (tile.x - root.document-scroll-x) * 1px;
+                        y: (tile.y - root.document-scroll-y) * 1px;
                         width: tile.width * 1px;
                         height: tile.height * 1px;
                         background: tile.bitmap.width > 0 ? transparent : ReaderColors.page-pending;
@@ -527,8 +546,8 @@ export component MainWindow inherits Window {
                     }
 
                     for slot in root.pages: Rectangle {
-                        x: slot.x * 1px;
-                        y: slot.y * 1px;
+                        x: (slot.x - root.document-scroll-x) * 1px;
+                        y: (slot.y - root.document-scroll-y) * 1px;
                         width: slot.width * 1px;
                         height: slot.height * 1px;
                         accessible-role: image;
@@ -623,70 +642,129 @@ export component MainWindow inherits Window {
                 }
             }
 
+            // The home screen shares the reader canvas and scrolls only its recent-file list.
             if !root.document-open: Rectangle {
-                width: min(462px, parent.width - 48px);
-                height: min(parent.height - 32px, root.recent-items.length > 0 ? 328px : 196px);
-                background: ReaderColors.header;
-                border-width: 1px;
-                border-color: ReaderColors.border;
-                border-radius: 14px;
+                width: min(720px, parent.width - 48px);
+                height: min(parent.height - 28px, root.recent-items.length > 0 ? 350px : 224px);
                 clip: true;
 
-                FileMark { x: 22px; y: 25px; width: 42px; height: 42px; }
-                Text {
-                    x: 22px;
-                    y: 81px;
-                    text: "Open a PDF";
-                    color: ReaderColors.ink;
-                    font-size: 25px;
-                    font-weight: 650;
+                Rectangle {
+                    width: parent.width;
+                    height: 216px;
+                    y: 0;
+                    border-radius: 20px;
+                    border-width: 1px;
+                    border-color: ReaderColors.border;
+                    background: ReaderColors.surface;
+
+                    VerticalLayout {
+                        x: 30px;
+                        width: parent.width - 250px;
+                        height: self.preferred-height;
+                        spacing: 12px;
+
+                        Text {
+                            text: "Open a PDF";
+                            color: ReaderColors.ink;
+                            font-size: 34px;
+                            font-weight: 700;
+                        }
+                        Text {
+                            text: "Drop a PDF anywhere, or open it from your device.";
+                            color: ReaderColors.muted;
+                            wrap: word-wrap;
+                        }
+                        HorizontalLayout {
+                            spacing: 8px;
+                            alignment: start;
+                            ToolButton {
+                                label: "Open file";
+                                primary: true;
+                                control-height: 40px;
+                                usable: !root.modal-open;
+                                activated => { root.command("open"); }
+                            }
+                            ToolButton {
+                                label: "Open PDF link";
+                                quiet: true;
+                                control-height: 40px;
+                                usable: !root.modal-open && !root.link-downloading;
+                                activated => { root.command("open-link"); }
+                            }
+                        }
+                    }
+
+                    Rectangle {
+                        x: parent.width - self.width - 14px;
+                        width: 190px;
+                        height: parent.height - 28px;
+                        border-radius: 15px;
+                        background: ReaderColors.selected;
+                        clip: true;
+
+                        Rectangle {
+                            x: 52px;
+                            y: 25px;
+                            width: 82px;
+                            height: 107px;
+                            border-radius: 10px;
+                            border-width: 1px;
+                            border-color: ReaderColors.accent-line.transparentize(0.48);
+                        }
+                        Rectangle {
+                            x: 67px;
+                            y: 45px;
+                            width: 81px;
+                            height: 110px;
+                            border-radius: 10px;
+                            border-width: 1px;
+                            border-color: ReaderColors.accent-line.transparentize(0.28);
+                            background: ReaderColors.surface;
+                            Rectangle {
+                                x: 13px; y: 15px; width: 25px; height: 6px;
+                                background: ReaderColors.accent-line; border-radius: 3px;
+                            }
+                            Rectangle {
+                                x: 13px; y: 34px; width: parent.width - 26px; height: 36px;
+                                background: ReaderColors.selected; border-radius: 5px;
+                            }
+                            Rectangle {
+                                x: 13px; y: 79px; width: parent.width - 26px; height: 3px;
+                                background: ReaderColors.border; border-radius: 1px;
+                            }
+                            Rectangle {
+                                x: 13px; y: 87px; width: 32px; height: 3px;
+                                background: ReaderColors.border; border-radius: 1px;
+                            }
+                        }
+                    }
                 }
-                Text {
-                    x: 23px;
-                    y: 115px;
-                    text: "Drop a PDF here or pick a file.";
-                    color: ReaderColors.muted;
-                }
-                ToolButton {
-                    x: 21px;
-                    y: 146px;
-                    width: 105px;
-                    height: 38px;
-                    label: "Open file";
-                    primary: true;
-                    usable: !root.modal-open;
-                    activated => { root.command("open"); }
-                }
-                ToolButton {
-                    x: 137px;
-                    y: 146px;
-                    width: 134px;
-                    height: 38px;
-                    label: "Open PDF link";
-                    usable: !root.modal-open && !root.link-downloading;
-                    activated => { root.command("open-link"); }
-                }
+
                 if root.recent-items.length > 0: Rectangle {
-                    x: 22px;
-                    y: 203px;
-                    width: parent.width - 44px;
-                    height: parent.height - self.y - 12px;
-                    Rectangle { y: 0; height: 1px; background: ReaderColors.border; }
+                    y: 230px;
+                    width: parent.width;
+                    height: parent.height - self.y;
+                    background: ReaderColors.surface;
+                    border-radius: 16px;
+                    border-width: 1px;
+                    border-color: ReaderColors.border;
                     Text {
-                        x: 0;
+                        x: 16px;
                         y: 10px;
                         text: "Recent files";
-                        font-weight: 600;
-                        color: ReaderColors.muted;
+                        font-weight: 650;
+                        color: ReaderColors.ink;
                     }
                     ListView {
-                        y: 34px;
-                        height: max(0px, parent.height - self.y);
+                        x: 8px;
+                        y: 35px;
+                        width: parent.width - 16px;
+                        height: max(0px, parent.height - self.y - 5px);
                         horizontal-scrollbar-policy: always-off;
-                        for item[index] in root.recent-items: ToolButton {
+                        for item[index] in root.recent-items: MenuAction {
                             label: item.label;
-                            text-align: left;
-                            height: 33px;
+                            leading-space: 23px;
+                            ToolbarIcon { commands: "M3.5 2.5 H10 L12.5 5 V13.5 H3.5 Z M10 2.5 V5 H12.5 M6 8 H10 M6 10.5 H10"; }
                             usable: !root.modal-open;
                             activated => { root.open-recent(index); }
                         }
@@ -833,14 +911,14 @@ export component MainWindow inherits Window {
 
             ToolButton {
                 x: 9px;
-                y: 4px;
+                y: 7px;
                 width: 114px;
                 height: 39px;
                 name: "New tab";
                 quiet: true;
                 usable: !root.modal-open;
                 activated => { root.command("new-tab"); }
-                Image { x: 4px; width: 27px; height: 27px; source: @image-url("../assets/tinypdf.png"); accessible-role: none; }
+                FileMark { x: 4px; width: 27px; height: 27px; }
                 Text {
                     x: 39px;
                     height: parent.height;
@@ -855,8 +933,8 @@ export component MainWindow inherits Window {
             tabs-strip := Flickable {
                 x: 128px;
                 y: 0;
-                width: min(root.tabs.length * root.tab-step, parent.width - 326px);
-                height: 47px;
+                width: min(root.tabs.length * root.tab-step, parent.width - (root.print-available ? 515px : root.document-open ? 442px : 326px));
+                height: root.tab-strip-height;
                 content-width: max(self.width, root.tabs.length * root.tab-step);
                 content-height: self.height;
                 mouse-drag-pan-enabled: false;
@@ -865,14 +943,14 @@ export component MainWindow inherits Window {
 
                 for tab[index] in root.tabs: Rectangle {
                     x: index * root.tab-step;
-                    y: 6px;
-                    width: root.tab-step - 4px;
+                    y: 9px;
+                    width: root.tab-step - 5px;
                     height: 36px;
-                    background: index == root.active-tab ? ReaderColors.surface : transparent;
+                    background: index == root.active-tab ? ReaderColors.raised : transparent;
                     border-radius: 7px;
                     border-width: 1px;
                     border-color: index == root.active-tab ? ReaderColors.border : transparent;
-                    FileMark { x: 8px; width: 23px; height: 23px; }
+                    FileMark { x: 9px; width: 20px; height: 20px; }
                     ToolButton {
                         x: 31px;
                         quiet: true;
@@ -891,7 +969,8 @@ export component MainWindow inherits Window {
                         y: 2px;
                         width: 34px;
                         height: parent.height - 4px;
-                        label: "X";
+                        label: "×";
+                        emphasized-glyph: true;
                         name: "Close " + tab.title;
                         usable: !root.modal-open;
                         activated => { root.close-tab(index); if (!root.modal-open) { keyboard.focus(); } }
@@ -899,48 +978,79 @@ export component MainWindow inherits Window {
                     if index == root.active-tab: Rectangle {
                         y: parent.height - 2px;
                         height: 2px;
-                        width: parent.width - 18px;
-                        background: ReaderColors.accent;
+                        width: parent.width - 24px;
+                        background: ReaderColors.accent-line;
+                        border-radius: 1px;
                     }
                 }
             }
             if root.tab-overflow: ToolButton {
                 x: tabs-strip.x + tabs-strip.width;
-                y: 6px;
+                y: 9px;
                 width: 34px;
                 height: 36px;
                 label: "‹";
                 name: "Previous tab";
+                quiet: true;
+                emphasized-glyph: true;
                 usable: !root.modal-open;
                 activated => { root.command("previous-tab"); }
             }
             if root.tab-overflow: ToolButton {
                 x: tabs-strip.x + tabs-strip.width + 34px;
-                y: 6px;
+                y: 9px;
                 width: 34px;
                 height: 36px;
                 label: "›";
                 name: "Next tab";
+                quiet: true;
+                emphasized-glyph: true;
                 usable: !root.modal-open;
                 activated => { root.command("next-tab"); }
             }
             ToolButton {
                 x: tabs-strip.x + tabs-strip.width + (root.tab-overflow ? 70px : 3px);
-                y: 6px;
+                y: 9px;
                 width: 34px;
                 height: 36px;
                 label: "+";
                 name: "Create new tab";
+                quiet: true;
+                emphasized-glyph: true;
                 usable: !root.modal-open;
                 activated => { root.command("new-tab"); }
             }
 
+            if root.print-available: ToolButton {
+                x: parent.width - 258px;
+                y: 9px;
+                width: 64px;
+                height: 36px;
+                label: "Print";
+                name: "Print document";
+                quiet: true;
+                usable: !root.modal-open;
+                activated => { root.command("print"); }
+            }
+
+            if root.document-open: ToolButton {
+                x: parent.width - 186px;
+                y: 9px;
+                width: 94px;
+                height: 36px;
+                label: "Open file";
+                primary: true;
+                usable: !root.modal-open;
+                activated => { root.command("open"); }
+            }
+
             ToolButton {
                 x: parent.width - 88px;
-                y: 6px;
+                y: 9px;
                 width: 80px;
                 height: 36px;
                 label: "Settings";
+                quiet: true;
                 usable: !root.modal-open;
                 activated => { settings-menu.show(); }
 
@@ -948,7 +1058,7 @@ export component MainWindow inherits Window {
                     x: parent.width - self.width;
                     y: parent.height + 5px;
                     width: 286px;
-                    height: min(374px, root.height - 68px);
+                    height: min(560px, root.height - 68px);
                     close-policy: close-on-click-outside;
                     Rectangle {
                         background: ReaderColors.surface;
@@ -961,26 +1071,39 @@ export component MainWindow inherits Window {
                                 padding: 8px;
                                 spacing: 3px;
                                 Text { text: "Appearance"; color: ReaderColors.muted; font-size: 12px; }
-                                ToolButton {
+                                MenuAction {
                                     label: root.dark-mode ? "Use light theme" : "Use dark theme";
                                     text-align: left;
                                     activated => { root.command("toggle-theme"); }
                                 }
                                 Text { text: "Startup and memory"; color: ReaderColors.muted; font-size: 12px; }
-                                ToolButton {
+                                MenuAction {
                                     label: root.restore-session ? "Restore tabs (on)" : "Restore tabs (off)";
                                     selected: root.restore-session;
                                     text-align: left;
                                     activated => { root.command("settings-session"); }
                                 }
-                                ToolButton {
+                                MenuAction {
                                     label: root.memory-saver ? "Memory saver (on)" : "Memory saver (off)";
                                     selected: root.memory-saver;
                                     text-align: left;
                                     activated => { root.command("settings-memory"); }
                                 }
+                                Text { text: "PDF renderer"; color: ReaderColors.muted; font-size: 12px; }
+                                for renderer in [
+                                    { id: "pdfium", label: "PDFium (default)" },
+                                    { id: "hayro", label: "Hayro" },
+                                    { id: "pdfium-render", label: "pdfium-render" },
+                                    { id: "pdf2", label: "pdf2 (experimental)" },
+                                    { id: "pdfium-rs", label: "PDFium-rs (Firecrawl)" },
+                                ]: MenuAction {
+                                    label: renderer.label;
+                                    selected: root.pdf-renderer == renderer.id;
+                                    text-align: left;
+                                    activated => { root.command("renderer-" + renderer.id); settings-menu.close(); }
+                                }
                                 Text { text: "Defaults for new PDFs"; color: ReaderColors.muted; font-size: 12px; }
-                                ToolButton {
+                                MenuAction {
                                     label: root.default-fit-width ? "Zoom: Fit width" : "Zoom: Fit page";
                                     text-align: left;
                                     activated => { root.command("settings-fit"); }
@@ -989,13 +1112,13 @@ export component MainWindow inherits Window {
                                     { id: "continuous", label: "Continuous scroll" },
                                     { id: "single", label: "Single page" },
                                     { id: "spread", label: "Two-page spread" },
-                                ]: ToolButton {
+                                ]: MenuAction {
                                     label: option.label;
                                     selected: root.default-reading-mode == option.id;
                                     text-align: left;
                                     activated => { root.command("settings-" + option.id); }
                                 }
-                                ToolButton {
+                                MenuAction {
                                     label: "Open PDF link";
                                     text-align: left;
                                     usable: !root.link-downloading;
@@ -1006,7 +1129,7 @@ export component MainWindow inherits Window {
                                     text-align: left;
                                     activated => { settings-menu.close(); root.command("default-apps"); }
                                 }
-                                ToolButton {
+                                MenuAction {
                                     label: "About TinyPDF";
                                     text-align: left;
                                     activated => { settings-menu.close(); about-tinypdf.show(); }
@@ -1042,132 +1165,164 @@ export component MainWindow inherits Window {
                 }
             }
 
+            // Keep page navigation and zoom centered between the document actions.
             toolbar := Rectangle {
                 visible: root.document-open;
                 y: root.tab-strip-height;
                 height: root.toolbar-height;
                 background: ReaderColors.surface;
-                Rectangle { y: 0; height: 1px; background: ReaderColors.border; }
                 Rectangle { y: parent.height - 1px; height: 1px; background: ReaderColors.border; }
 
                 HorizontalLayout {
-                    padding-left: 9px;
-                    padding-right: 9px;
-                    padding-top: 4px;
-                    padding-bottom: 4px;
+                    padding-left: 10px;
+                    padding-right: 10px;
+                    padding-top: 5px;
+                    padding-bottom: 5px;
                     spacing: 4px;
                     ToolButton {
                         label: "Pages";
                         name: "Toggle document sidebar";
+                        quiet: true;
+                        leading-space: 19px;
+                        ToolbarIcon { commands: "M2 3.5 H14 V12.5 H2 Z M6 3.5 V12.5"; }
                         usable: root.document-ready && !root.modal-open;
                         selected: root.sidebar-open;
                         activated => { root.command("toggle-sidebar"); }
                     }
-                    ToolbarDivider {}
-                    ToolButton {
-                        label: "‹";
-                        name: "Previous page";
-                        square: true;
-                        control-height: 40px;
-                        usable: root.document-ready && root.page-number > 1 && !root.modal-open;
-                        activated => { root.command("previous-page"); }
-                    }
-                    page-field := Entry {
-                        width: 53px;
-                        name: "Go to page";
-                        horizontal-alignment: center;
-                        input-type: number;
-                        enabled: root.document-ready && !root.modal-open;
-                        text: root.document-ready ? "" + root.page-number : "";
-                        changed has-focus => {
-                            if (!self.has-focus) { self.text = root.document-ready ? "" + root.page-number : ""; }
-                        }
-                        accepted(value) => {
-                            if (value.is-float()) { root.go-to-page(value.to-float()); }
-                            self.text = "" + root.page-number;
-                            keyboard.focus();
-                        }
-                    }
-                    Text {
-                        text: root.page-count > 0 ? "of " + root.page-count : "of —";
-                        font-size: 12px;
-                        color: ReaderColors.muted;
-                        vertical-alignment: center;
-                    }
-                    ToolButton {
-                        label: "›";
-                        name: "Next page";
-                        square: true;
-                        control-height: 40px;
-                        usable: root.page-number < root.page-count && !root.modal-open;
-                        activated => { root.command("next-page"); }
-                    }
                     ToolButton {
                         label: "Find";
                         name: "Find in document";
+                        quiet: true;
+                        leading-space: 19px;
+                        ToolbarIcon { commands: "M11.5 7 A4.5 4.5 0 1 0 2.5 7 A4.5 4.5 0 1 0 11.5 7 M10.3 10.3 L14 14"; }
                         usable: root.page-count > 0 && !root.modal-open;
                         selected: root.search-open;
                         activated => { root.command("toggle-search"); }
                     }
-                    ToolbarDivider {}
-                    ToolButton {
-                        label: "−";
-                        name: "Zoom out";
-                        square: true;
-                        control-height: 40px;
-                        usable: root.document-ready && !root.modal-open;
-                        activated => { root.command("zoom-out"); }
+                    Rectangle { horizontal-stretch: 1; }
+                    ToolbarGroup {
+                        preferred-width: paging.preferred-width;
+                        paging := HorizontalLayout {
+                            padding: 1px;
+                            spacing: 1px;
+                            ToolButton {
+                                label: "‹";
+                                name: "Previous page";
+                                emphasized-glyph: true;
+                                quiet: true;
+                                square: true;
+                                control-height: 40px;
+                                usable: root.document-ready && root.page-number > 1 && !root.modal-open;
+                                activated => { root.command("previous-page"); }
+                            }
+                            page-field := Entry {
+                                width: 53px;
+                                name: "Go to page";
+                                horizontal-alignment: center;
+                                input-type: number;
+                                enabled: root.document-ready && !root.modal-open;
+                                text: root.document-ready ? "" + root.page-number : "";
+                                changed has-focus => {
+                                    if (!self.has-focus) { self.text = root.document-ready ? "" + root.page-number : ""; }
+                                }
+                                accepted(value) => {
+                                    if (value.is-float()) { root.go-to-page(value.to-float()); }
+                                    self.text = "" + root.page-number;
+                                    keyboard.focus();
+                                }
+                            }
+                            Text {
+                                text: root.page-count > 0 ? "of " + root.page-count : "of —";
+                                font-size: 12px;
+                                color: ReaderColors.muted;
+                                vertical-alignment: center;
+                            }
+                            ToolButton {
+                                label: "›";
+                                name: "Next page";
+                                emphasized-glyph: true;
+                                quiet: true;
+                                square: true;
+                                control-height: 40px;
+                                usable: root.page-number < root.page-count && !root.modal-open;
+                                activated => { root.command("next-page"); }
+                            }
+                        }
                     }
-                    ToolButton {
-                        label: root.zoom-label;
-                        name: "Change zoom";
-                        usable: root.document-ready && !root.modal-open;
-                        activated => { zoom-menu.show(); }
-                        zoom-menu := PopupWindow {
-                            forward-focus: zoom-entry;
-                            y: parent.height + 5px;
-                            width: 178px;
-                            height: 52px;
-                            close-policy: close-on-click-outside;
-                            Rectangle {
-                                background: ReaderColors.surface;
-                                border-radius: 7px;
-                                border-width: 1px;
-                                border-color: ReaderColors.border;
-                                HorizontalLayout {
-                                    padding: 7px;
-                                    spacing: 3px;
-                                    zoom-entry := Entry {
-                                        name: "Zoom percentage";
-                                        placeholder-text: "Percent";
-                                        input-type: decimal;
-                                        text: root.zoom-percent.to-fixed(0);
-                                        init => { self.select-all(); }
-                                        accepted(value) => {
-                                            if (value.is-float()) { root.zoom-to(value.to-float()); zoom-menu.close(); }
-                                        }
-                                    }
-                                    ToolButton {
-                                        label: "Apply";
-                                        activated => {
-                                            if (zoom-entry.text.is-float()) { root.zoom-to(zoom-entry.text.to-float()); zoom-menu.close(); }
+                    ToolbarGroup {
+                        preferred-width: zooming.preferred-width;
+                        zooming := HorizontalLayout {
+                            padding: 1px;
+                            spacing: 1px;
+                            ToolButton {
+                                label: "−";
+                                name: "Zoom out";
+                                emphasized-glyph: true;
+                                quiet: true;
+                                square: true;
+                                control-height: 40px;
+                                usable: root.document-ready && !root.modal-open;
+                                activated => { root.command("zoom-out"); }
+                            }
+                            ToolButton {
+                                label: root.zoom-label;
+                                name: "Change zoom";
+                                quiet: true;
+                                usable: root.document-ready && !root.modal-open;
+                                activated => { zoom-menu.show(); }
+                                zoom-menu := PopupWindow {
+                                    forward-focus: zoom-entry;
+                                    y: parent.height + 5px;
+                                    width: 178px;
+                                    height: 52px;
+                                    close-policy: close-on-click-outside;
+                                    Rectangle {
+                                        background: ReaderColors.surface;
+                                        border-radius: 7px;
+                                        border-width: 1px;
+                                        border-color: ReaderColors.border;
+                                        HorizontalLayout {
+                                            padding: 7px;
+                                            spacing: 3px;
+                                            zoom-entry := Entry {
+                                                name: "Zoom percentage";
+                                                placeholder-text: "Percent";
+                                                input-type: decimal;
+                                                text: root.zoom-percent.to-fixed(0);
+                                                init => { self.select-all(); }
+                                                accepted(value) => {
+                                                    if (value.is-float()) { root.zoom-to(value.to-float()); zoom-menu.close(); }
+                                                }
+                                            }
+                                            ToolButton {
+                                                label: "Apply";
+                                                activated => {
+                                                    if (zoom-entry.text.is-float()) { root.zoom-to(zoom-entry.text.to-float()); zoom-menu.close(); }
+                                                }
+                                            }
                                         }
                                     }
                                 }
                             }
+                            ToolButton {
+                                label: "+";
+                                name: "Zoom in";
+                                emphasized-glyph: true;
+                                quiet: true;
+                                square: true;
+                                control-height: 40px;
+                                usable: root.document-ready && !root.modal-open;
+                                activated => { root.command("zoom-in"); }
+                            }
                         }
                     }
-                    ToolButton {
-                        label: "+";
-                        name: "Zoom in";
-                        square: true;
-                        control-height: 40px;
-                        usable: root.document-ready && !root.modal-open;
-                        activated => { root.command("zoom-in"); }
-                    }
+                    Rectangle { horizontal-stretch: 1; }
                     ToolButton {
                         label: "View";
                         name: "Page view";
+                        quiet: true;
+                        leading-space: 19px;
+                        ToolbarIcon { commands: "M2.5 3.5 H13.5 V9 H2.5 Z M2.5 12.5 H13.5"; }
                         usable: root.page-count > 0 && !root.modal-open;
                         activated => { view-menu.show(); }
                         view-menu := PopupWindow {
@@ -1207,11 +1362,10 @@ export component MainWindow inherits Window {
                             }
                         }
                     }
-                    Rectangle { horizontal-stretch: 1; }
-                    ToolbarDivider {}
                     ToolButton {
                         label: "Annotate";
                         name: "Toggle annotation tools";
+                        quiet: true;
                         usable: root.document-open && !root.modal-open;
                         selected: root.annotating;
                         activated => { root.toggle-annotations(); }
@@ -1219,15 +1373,18 @@ export component MainWindow inherits Window {
                     ToolButton {
                         label: "More";
                         name: "More document actions";
+                        quiet: true;
+                        leading-space: 19px;
+                        ToolbarIcon { commands: "M2.5 8 H4 M7.25 8 H8.75 M12 8 H13.5"; }
                         usable: root.document-open && !root.modal-open;
                         activated => { more-menu.show(); }
 
                         more-menu := PopupWindow {
                             x: parent.width - self.width;
                             y: parent.height + 5px;
-                            width: 218px;
-                            height: min(root.height - 110px,
-                                14px + 38px * (7 + (root.ocr-available ? 4 : 0) + (root.print-available ? 1 : 0)));
+                            width: 272px;
+                            height: min(root.height - 112px,
+                                26px + 34px * (7 + (root.ocr-available ? 4 : 0)));
                             close-policy: close-on-click-outside;
                             Rectangle {
                                 background: ReaderColors.surface;
@@ -1235,55 +1392,49 @@ export component MainWindow inherits Window {
                                 border-width: 1px;
                                 border-color: ReaderColors.border;
                                 ScrollView {
+                                    width: parent.width;
+                                    height: parent.height;
                                     horizontal-scrollbar-policy: always-off;
                                     VerticalLayout {
-                                        padding: 7px;
-                                        spacing: 2px;
+                                        padding: 6px;
                                         for item in [
-                                            { label: "Rotate clockwise", id: "rotate" },
-                                            { label: "Fullscreen", id: "toggle-fullscreen" },
-                                            { label: "Bookmark this page", id: "bookmark" },
-                                            { label: "Document information", id: "metadata" },
-                                            { label: "Save As", id: "save-as" },
-                                        ]: ToolButton {
+                                            { label: "Save", id: "save", shortcut: "Ctrl+S" },
+                                            { label: "Save As", id: "save-as", shortcut: "Ctrl+Shift+S" },
+                                        ]: MenuAction {
                                             label: item.label;
-                                            text-align: left;
+                                            shortcut: item.shortcut;
                                             activated => { root.command(item.id); more-menu.close(); }
                                         }
-                                        ToolButton {
+                                        Rectangle {
+                                            height: 7px;
+                                            Rectangle { y: 3px; height: 1px; background: ReaderColors.border; }
+                                        }
+                                        for item in [
+                                            { label: "Rotate clockwise", id: "rotate", shortcut: "" },
+                                            { label: "Fullscreen", id: "toggle-fullscreen", shortcut: "F11" },
+                                            { label: "Bookmark this page", id: "bookmark", shortcut: "" },
+                                            { label: "Document information", id: "metadata", shortcut: "" },
+                                        ]: MenuAction {
+                                            label: item.label;
+                                            shortcut: item.shortcut;
+                                            activated => { root.command(item.id); more-menu.close(); }
+                                        }
+                                        Rectangle {
+                                            height: 7px;
+                                            Rectangle { y: 3px; height: 1px; background: ReaderColors.border; }
+                                        }
+                                        MenuAction {
                                             label: "View page text";
-                                            text-align: left;
                                             activated => { root.command("page-text"); more-menu.close(); }
                                         }
-                                        if root.ocr-available: ToolButton {
-                                            label: "Read page aloud";
-                                            text-align: left;
-                                            activated => { root.command("read-aloud"); more-menu.close(); }
-                                        }
-                                        if root.ocr-available: ToolButton {
-                                            label: "Stop reading";
-                                            text-align: left;
-                                            activated => { root.command("stop-reading"); more-menu.close(); }
-                                        }
-                                        if root.ocr-available: ToolButton {
-                                            label: "Extract page text (OCR)";
-                                            text-align: left;
-                                            activated => { root.command("recognize-page"); more-menu.close(); }
-                                        }
-                                        if root.ocr-available: ToolButton {
-                                            label: "Select area for OCR";
-                                            text-align: left;
-                                            activated => { root.command("tool-ocr"); more-menu.close(); }
-                                        }
-                                        ToolButton {
-                                            label: "Save";
-                                            text-align: left;
-                                            activated => { root.command("save"); more-menu.close(); }
-                                        }
-                                        if root.print-available: ToolButton {
-                                            label: "Print";
-                                            text-align: left;
-                                            activated => { root.command("print"); more-menu.close(); }
+                                        for item in root.ocr-available ? [
+                                            { label: "Read page aloud", id: "read-aloud" },
+                                            { label: "Stop reading", id: "stop-reading" },
+                                            { label: "Extract page text (OCR)", id: "recognize-page" },
+                                            { label: "Select area for OCR", id: "tool-ocr" },
+                                        ] : []: MenuAction {
+                                            label: item.label;
+                                            activated => { root.command(item.id); more-menu.close(); }
                                         }
                                     }
                                 }
@@ -1442,9 +1593,25 @@ export component MainWindow inherits Window {
             width-picked(value) => { root.pen-width(value); root.reveal(); }
         }
 
+        if root.print-open: PrintPanel {
+            width: parent.width;
+            height: parent.height;
+            document: root.print-document;
+            printers: root.print-printers;
+            preview: root.print-preview;
+            preview-error: root.print-preview-error;
+            page: root.print-page;
+            page-count: root.print-page-count;
+            status: root.print-status;
+            busy: root.print-busy;
+            dismissed => { root.close-print(); }
+            step-page(step) => { root.step-print-preview(step); }
+            submit(printer, pages, copies) => { root.submit-print(printer, pages, copies); }
+        }
+
         prompt-scope := FocusScope {
-            enabled: root.modal-open;
-            visible: root.modal-open;
+            enabled: root.modal-open && !root.print-open;
+            visible: root.modal-open && !root.print-open;
             Rectangle {
                 background: #0a0c10bd;
                 TouchArea {}

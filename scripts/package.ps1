@@ -6,6 +6,8 @@ param(
 
     [string] $PdfiumArchive,
 
+    [string] $PrintingModule,
+
     [string] $MakeNsi,
 
     [string] $OutputDirectory
@@ -34,6 +36,7 @@ if (-not $platform) { throw "Unsupported target $Target." }
 $windowsTarget = $platform -like 'win-*'
 $macTarget = $platform -like 'mac-*'
 if ($MakeNsi -and -not $windowsTarget) { throw 'NSIS packages Windows targets only.' }
+if ($PrintingModule -and -not $windowsTarget) { throw 'The printing module is a Windows DLL.' }
 $binaryName = if ($windowsTarget) { 'tinypdf.exe' } else { 'tinypdf' }
 
 if ($Binary) {
@@ -83,6 +86,26 @@ try {
     $reader.Dispose()
 }
 
+if ($windowsTarget) {
+    if (-not $PrintingModule) { $PrintingModule = Join-Path $binaryFile.DirectoryName 'tinypdf_printing.dll' }
+    $moduleFile = Get-Item -LiteralPath $PrintingModule
+    if ($moduleFile.PSIsContainer) { throw 'The printing module must be a DLL file.' }
+    $stream = [IO.File]::OpenRead($moduleFile.FullName)
+    $reader = [IO.BinaryReader]::new($stream)
+    try {
+        if ($reader.ReadUInt16() -ne 0x5A4D) { throw 'The printing module lacks a DOS header.' }
+        $stream.Position = 0x3C
+        $stream.Position = $reader.ReadUInt32()
+        if ($reader.ReadUInt32() -ne 0x4550 -or $reader.ReadUInt16() -ne $expected) {
+            throw "The printing module does not match $Target."
+        }
+        $stream.Position += 16
+        if (($reader.ReadUInt16() -band 0x2000) -eq 0) { throw 'The printing module is not a DLL.' }
+    } finally {
+        $reader.Dispose()
+    }
+}
+
 $pdfium = & (Join-Path $PSScriptRoot 'prepare-pdfium.ps1') -Platform $platform -Archive $PdfiumArchive
 $pdfiumRoot = Split-Path -Parent (Split-Path -Parent $pdfium)
 $name = "TinyPDF-$platform"
@@ -123,8 +146,34 @@ try {
     $stagedLibrary = Join-Path $libraryDir (Split-Path -Leaf $pdfium)
     Copy-Item -LiteralPath $binaryFile.FullName -Destination $stagedBinary
     Copy-Item -LiteralPath $pdfium -Destination $stagedLibrary
+    if ($windowsTarget) {
+        Copy-Item -LiteralPath $moduleFile.FullName -Destination (Join-Path $libraryDir 'tinypdf_printing.dll')
+    }
     Copy-Item -LiteralPath (Join-Path $pdfiumRoot 'LICENSE'), (Join-Path $pdfiumRoot 'VERSION') -Destination $noticesDir
     Copy-Item -LiteralPath (Join-Path $pdfiumRoot 'licenses') -Destination $noticesDir -Recurse
+    if ($windowsTarget) {
+        $metadata = & cargo metadata --locked --format-version 1 --manifest-path (Join-Path $root 'Cargo.toml') --filter-platform $Target
+        if ($LASTEXITCODE -ne 0) { throw 'Could not resolve Rust dependency notices.' }
+        $renderers = @('firecrawl-pdfium', 'pdfium-render', 'pdf2', 'pdf2-render', 'vello_cpu', 'vello_common')
+        $packages = ($metadata | ConvertFrom-Json).packages | Where-Object {
+            $_.name -in $renderers -or $_.name -like 'hayro*'
+        }
+        $notices = foreach ($crate in $packages | Sort-Object name, version) {
+            $cratePath = Split-Path -Parent $crate.manifest_path
+            "===== $($crate.name) $($crate.version) ($($crate.license)) ====="
+            $files = @(Get-ChildItem -LiteralPath $cratePath -File | Where-Object Name -Match '^(LICENSE|COPYING|NOTICE)')
+            $assets = Join-Path $cratePath 'assets'
+            if (Test-Path -LiteralPath $assets -PathType Container) {
+                $files += Get-ChildItem -LiteralPath $assets -File | Where-Object Name -Match 'LICENSE|COPYING|NOTICE'
+            }
+            foreach ($file in $files | Sort-Object Name) {
+                $file.Name
+                Get-Content -LiteralPath $file.FullName -Raw
+            }
+        }
+        @('===== TinyPDF ====='; Get-Content -LiteralPath (Join-Path $root 'LICENSE') -Raw; $notices) |
+            Set-Content -LiteralPath (Join-Path $noticesDir 'licenses/tinypdf-renderers.txt') -Encoding utf8
+    }
     if (-not $IsWindows) {
         & chmod 755 $stagedBinary
         if ($LASTEXITCODE -ne 0) { throw 'Could not make the packaged app executable.' }
@@ -155,6 +204,7 @@ try {
     [PSCustomObject] @{
         Target = $Target
         BinaryBytes = (Get-Item -LiteralPath $stagedBinary).Length
+        PrintingModuleBytes = if ($windowsTarget) { $moduleFile.Length }
         PdfiumBytes = (Get-Item -LiteralPath $stagedLibrary).Length
         PayloadBytes = (Get-ChildItem -LiteralPath $payload -File -Recurse | Measure-Object Length -Sum).Sum
         Archive = $archive

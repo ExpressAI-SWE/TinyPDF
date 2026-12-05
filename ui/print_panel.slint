@@ -1,0 +1,205 @@
+import { ComboBox } from "std-widgets.slint";
+import { Entry, ReaderColors, ToolButton } from "controls.slint";
+
+export component PrintPanel inherits Rectangle {
+    in property <string> document;
+    in property <[string]> printers;
+    in property <image> preview;
+    in property <int> page;
+    in property <int> page-count;
+    in property <string> preview-error;
+    in property <string> status;
+    in property <bool> busy;
+    callback dismissed();
+    callback step-page(int);
+    callback submit(string, string, string);
+
+    background: #10141bb8;
+
+    // Keep pointer input inside the print workspace while the reader is dimmed.
+    TouchArea {}
+    key-scope := FocusScope {
+        init => { self.focus(); }
+        key-pressed(event) => {
+            if (event.text == Key.Escape) {
+                if (!root.busy) { root.dismissed(); }
+                return accept;
+            }
+            return reject;
+        }
+
+        Rectangle {
+            width: min(875px, parent.width - 28px);
+            height: min(650px, parent.height - 28px);
+            background: ReaderColors.surface;
+            border-color: ReaderColors.border;
+            border-width: 1px;
+            border-radius: 17px;
+            clip: true;
+            accessible-role: groupbox;
+            accessible-label: "Print document";
+
+            VerticalLayout {
+                spacing: 0;
+
+                Rectangle {
+                    height: 65px;
+                    background: ReaderColors.header;
+                    HorizontalLayout {
+                        padding-left: 20px;
+                        padding-right: 15px;
+                        padding-top: 9px;
+                        padding-bottom: 9px;
+                        spacing: 8px;
+                        VerticalLayout {
+                            height: self.preferred-height;
+                            horizontal-stretch: 1;
+                            spacing: 3px;
+                            Text { text: "Print document"; color: ReaderColors.ink; font-size: 19px; font-weight: 680; }
+                            Text { text: root.document; color: ReaderColors.muted; overflow: elide; font-size: 12px; }
+                        }
+                        ToolButton {
+                            label: "×";
+                            name: "Close print preview";
+                            emphasized-glyph: true;
+                            square: true;
+                            quiet: true;
+                            usable: !root.busy;
+                            activated => { root.dismissed(); }
+                        }
+                    }
+                }
+
+                // The preview is independent of the output range, so any source
+                // page can be inspected without changing what will be printed.
+                HorizontalLayout {
+                    vertical-stretch: 1;
+                    Rectangle {
+                        background: ReaderColors.background;
+                        horizontal-stretch: 1;
+                        VerticalLayout {
+                            padding: 14px;
+                            spacing: 8px;
+                            Rectangle {
+                                vertical-stretch: 1;
+                                Image {
+                                    width: parent.width;
+                                    height: parent.height;
+                                    source: root.preview;
+                                    image-fit: contain;
+                                    accessible-role: image;
+                                    accessible-label: "Print preview page " + root.page;
+                                }
+                                if root.preview.width == 0: Text {
+                                    width: parent.width - 24px;
+                                    text: root.preview-error != "" ? root.preview-error : "Rendering preview…";
+                                    color: ReaderColors.muted;
+                                    horizontal-alignment: center;
+                                    wrap: word-wrap;
+                                }
+                            }
+                            HorizontalLayout {
+                                alignment: center;
+                                spacing: 8px;
+                                ToolButton {
+                                    label: "‹";
+                                    name: "Previous preview page";
+                                    square: true;
+                                    quiet: true;
+                                    emphasized-glyph: true;
+                                    usable: root.page > 1 && !root.busy && (root.preview.width > 0 || root.preview-error != "");
+                                    activated => { root.step-page(-1); }
+                                }
+                                Text {
+                                    text: root.page + " / " + root.page-count;
+                                    color: ReaderColors.muted;
+                                    vertical-alignment: center;
+                                    accessible-label: "Preview page " + root.page + " of " + root.page-count;
+                                    accessible-live-region: polite;
+                                }
+                                ToolButton {
+                                    label: "›";
+                                    name: "Next preview page";
+                                    square: true;
+                                    quiet: true;
+                                    emphasized-glyph: true;
+                                    usable: root.page < root.page-count && !root.busy && (root.preview.width > 0 || root.preview-error != "");
+                                    activated => { root.step-page(1); }
+                                }
+                            }
+                        }
+                    }
+
+                    Rectangle {
+                        width: 250px;
+                        Rectangle { x: 0; width: 1px; background: ReaderColors.border; }
+                        VerticalLayout {
+                            padding: 16px;
+                            spacing: 6px;
+                            alignment: start;
+                            Text { text: "Printer"; color: ReaderColors.ink; font-weight: 650; }
+                            printer := ComboBox {
+                                model: root.printers;
+                                current-index: root.printers.length > 0 ? 0 : -1;
+                                enabled: root.printers.length > 0 && !root.busy;
+                                accessible-label: "Printer";
+                            }
+                            Rectangle { height: 4px; }
+                            Text { text: "Pages"; color: ReaderColors.ink; font-weight: 650; }
+                            pages := Entry {
+                                name: "Pages to print";
+                                placeholder-text: "All pages";
+                                enabled: !root.busy;
+                            }
+                            Text { text: "Enter a page or range, such as 2–5."; color: ReaderColors.muted; font-size: 11px; }
+                            Rectangle { height: 4px; }
+                            Text { text: "Copies"; color: ReaderColors.ink; font-weight: 650; }
+                            copies := Entry {
+                                name: "Print copies";
+                                input-type: number;
+                                text: "1";
+                                enabled: !root.busy;
+                            }
+                        }
+                    }
+                }
+
+                Rectangle {
+                    height: 62px;
+                    background: ReaderColors.header;
+                    Rectangle { y: 0; height: 1px; background: ReaderColors.border; }
+                    HorizontalLayout {
+                        padding-left: 16px;
+                        padding-right: 15px;
+                        padding-top: 10px;
+                        padding-bottom: 10px;
+                        spacing: 8px;
+                        Text {
+                            text: root.status;
+                            color: ReaderColors.muted;
+                            font-size: 12px;
+                            vertical-alignment: center;
+                            wrap: word-wrap;
+                            overflow: elide;
+                            horizontal-stretch: 1;
+                            accessible-live-region: polite;
+                        }
+                        ToolButton {
+                            label: "Cancel";
+                            quiet: true;
+                            usable: !root.busy;
+                            activated => { root.dismissed(); }
+                        }
+                        ToolButton {
+                            label: root.busy ? "Printing…" : printer.current-value == "Microsoft Print to PDF" ? "Save PDF…" : printer.current-value == "Microsoft XPS Document Writer" ? "Save XPS…" : "Print";
+                            name: "Submit print job";
+                            primary: true;
+                            usable: !root.busy && printer.current-value != "" && root.preview.width > 0;
+                            activated => { root.submit(printer.current-value, pages.text, copies.text); }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

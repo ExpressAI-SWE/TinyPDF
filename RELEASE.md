@@ -1,5 +1,11 @@
 # TinyPDF v1 preview for Windows x64
 
+## Publishing a beta
+
+Set the version in the workspace manifests and lockfile, then push an annotated tag matching the app version. The Windows workflow checks the executable version, audits dependencies, and tests the packages. After those jobs succeed, it publishes the Setup EXE, MSI, portable ZIP, and their checksums as a GitHub prerelease. The MSIX stays in the workflow artifacts for signing and validation.
+
+## Beta 1 history
+
 The v1 candidate tracks version `1.0.0-beta.1`. Its Windows Installer version is `0.99.1`, which allows a later Windows `1.0.0` package to supersede it. The v1 changes add PDF links, Windows Default Apps registration, new button states, and per-tab open and save recovery. Each download has a 128 MiB limit and a fixed timeout. The app keeps downloaded PDFs temporarily until you close the tab or save a permanent copy.
 
 The v1 candidate passed 14 Rust tests and Windows desktop checks covering corrupt PDF retry, recovery after restoring a missing PDFium DLL, incorrect and correct passwords, HTTP redirects, a live HTTPS PDF, HTML rejection, and cleanup after closing a downloaded PDF. A 501-page run delivered 6,000 wheel events and 299 direction reversals. The final view matched the initial reference crop byte for byte. Peak total working set was 41.72 MiB and idle private commit was 7.57 MiB.

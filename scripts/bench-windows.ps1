@@ -13,6 +13,8 @@ param(
     [ValidateRange(1, 60)]
     [int] $WarmupSeconds = 5,
 
+    [switch] $TrackPrintingModule,
+
     [switch] $Browser
 )
 
@@ -63,6 +65,19 @@ function Measure-ReaderGpuMemory([int[]] $ProcessIds) {
     if ($matched) {
         @{ DedicatedBytes = [long]$dedicated; SharedBytes = [long]$shared }
     }
+}
+
+function Measure-ReaderGpuUtilization([int[]] $ProcessIds) {
+    try {
+        $sets = @(Get-Counter '\GPU Engine(*)\Utilization Percentage' -SampleInterval 1 -MaxSamples 2 -ErrorAction Stop)
+        $samples = $sets[-1].CounterSamples
+    } catch {
+        return $null
+    }
+    $matched = @($samples | Where-Object {
+        $_.InstanceName -match '^pid_(\d+)_' -and [int]$Matches[1] -in $ProcessIds
+    })
+    if ($matched.Count) { [Math]::Round(($matched | Measure-Object CookedValue -Sum).Sum, 3) }
 }
 
 $measurements = for ($run = 1; $run -le $Runs; $run++) {
@@ -126,6 +141,18 @@ $measurements = for ($run = 1; $run -le $Runs; $run++) {
         $idleCpu = ([double]($reported.Values | Measure-Object -Sum).Sum - $startingCpu)
         $idleCpuPercent = 100.0 * $idleCpu / $idleClock.Elapsed.TotalSeconds
         $gpu = Measure-ReaderGpuMemory @($tree.Id)
+        $gpuUse = Measure-ReaderGpuUtilization @($tree.Id)
+        $processFilter = ($tree.Id | ForEach-Object { "IDProcess = $_" }) -join ' OR '
+        $memory = @(Get-CimInstance Win32_PerfRawData_PerfProc_Process -Filter $processFilter -ErrorAction SilentlyContinue)
+        $privateWorking = if ($memory.Count -eq $tree.Count) {
+            [long]($memory | Measure-Object WorkingSetPrivate -Sum).Sum
+        }
+        $commit = if ($memory.Count -eq $tree.Count) {
+            [long]($memory | Measure-Object PageFileBytes -Sum).Sum
+        }
+        $printingLoaded = if ($TrackPrintingModule) {
+            @($process.Modules | Where-Object ModuleName -eq 'tinypdf_printing.dll').Count -ne 0
+        }
 
         $measurement = [PSCustomObject]@{
             Run = $run
@@ -140,6 +167,10 @@ $measurements = for ($run = 1; $run -le $Runs; $run++) {
             WorkingSetBytes = $working
             SampledPeakWorkingSetBytes = $peakWorking
             PrivateBytes = $privateBytes
+            PrivateWorkingSetBytes = $privateWorking
+            CommittedBytes = $commit
+            PrintingModuleLoaded = $printingLoaded
+            IdleGpuPercent = $gpuUse
             IdleCpuPercentOfOneCore = [Math]::Round($idleCpuPercent, 3)
             GpuDedicatedBytes = $gpu.DedicatedBytes
             GpuSharedBytes = $gpu.SharedBytes

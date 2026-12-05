@@ -40,6 +40,11 @@
             <RegistryValue Root="HKCU" Key="Software\Classes\.pdf\OpenWithProgids"
                            Name="TinyPDF.MSI.PDF" Value="" Type="string" />
           </Component>
+          <Component Id="PrintingModule" Guid="389069BD-C4BF-4475-831F-3EF12B74FF77" Win64="yes">
+            <File Source="$(var.Payload)\tinypdf_printing.dll" />
+            <RegistryValue Root="HKCU" Key="Software\ExpressAI-SWE\TinyPDF MSI" Name="PrintingModule"
+                           Type="integer" Value="1" KeyPath="yes" />
+          </Component>
           <?include $(var.Notices) ?>
         </Directory>
       </Directory>
@@ -55,6 +60,7 @@
     <Feature Id="Reader" Title="TinyPDF" Level="1">
       <ComponentRef Id="ReaderFiles" />
       <ComponentRef Id="ReaderShortcut" />
+      <ComponentRef Id="PrintingModule" />
       <ComponentRef Id="PdfiumNotices" />
       <ComponentRef Id="PdfiumLicenses" />
     </Feature>

@@ -57,6 +57,12 @@ impl App {
                     self.sync_load(ui);
                 }
             }
+            #[cfg(windows)]
+            Event::Printers(token, result) => self.print_printers(ui, token, result),
+            #[cfg(windows)]
+            Event::PrintPreview(token, page, result) => self.print_preview(ui, token, page, result),
+            #[cfg(windows)]
+            Event::PrintFinished(token, result) => self.print_finished(ui, token, result),
             Event::Status(message) => ui.set_status_text(message.into()),
             Event::Dimensions(id, start, sizes) => {
                 if let Some(index) = self.tabs.iter().position(|tab| tab.id == id) {
@@ -80,6 +86,7 @@ impl App {
                 if self
                     .active
                     .is_none_or(|index| self.tabs[index].id != key.tab)
+                    || key.renderer != self.settings.renderer
                 {
                     return;
                 }
@@ -117,6 +124,22 @@ impl App {
                     }
                 } else if self.requested.contains(&key) {
                     self.cache.insert(key, pixels, &self.plan);
+                }
+            }
+            Event::RasterFallback(key, reason) => {
+                if self
+                    .active
+                    .is_some_and(|index| self.tabs[index].id == key.tab)
+                    && key.renderer == self.settings.renderer
+                {
+                    ui.set_status_text(
+                        format!(
+                            "{} used PDFium for page {}. {reason}",
+                            key.renderer.label(),
+                            key.page + 1
+                        )
+                        .into(),
+                    );
                 }
             }
             Event::TileFailed(key, error) => {

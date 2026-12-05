@@ -1,0 +1,14 @@
+[package]
+name = "tinypdf-printing"
+version = "1.0.0-beta.2"
+edition = "2024"
+publish = false
+
+[lib]
+crate-type = ["rlib", "cdylib"]
+
+[dependencies]
+tinypdf-module-abi = { path = "../module-abi" }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "=0.61.2", features = ["Win32_Foundation", "Win32_Graphics_Gdi", "Win32_Storage_Xps", "Win32_Graphics_Printing"] }

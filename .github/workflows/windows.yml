@@ -3,6 +3,7 @@ name: Windows checks
 on:
   push:
     branches: [main, 'codex/**']
+    tags: ['v*-beta.*']
   pull_request:
     branches: [main]
   schedule:
@@ -59,9 +60,14 @@ jobs:
         run: |
           cargo build --release --locked
           if ($LASTEXITCODE) { throw 'Release build failed' }
+          if ($env:GITHUB_REF_TYPE -eq 'tag') {
+            $productVersion = (Get-Item ./target/release/tinypdf.exe).VersionInfo.ProductVersion
+            if ($env:GITHUB_REF_NAME -cne "v$productVersion") { throw 'Tag does not match the built executable version' }
+          }
           New-Item -ItemType Directory -Path target/installer-test -Force | Out-Null
           ./scripts/new-benchmark-pdf.ps1 -Output ./target/short.pdf -Pages 3
           ./scripts/new-benchmark-pdf.ps1 -Output ./target/long.pdf -Pages 4000
+          ./scripts/test-native-modules.ps1 -Executable ./target/release/tinypdf.exe -Pdf ./target/short.pdf
           ./scripts/bench-pdfium.ps1 -Executable ./target/release/tinypdf.exe -Pdf ./target/short.pdf -Runs 20 |
             Set-Content target/installer-test/short.json
           ./scripts/bench-pdfium.ps1 -Executable ./target/release/tinypdf.exe -Pdf ./target/long.pdf -Runs 10 |
@@ -99,3 +105,37 @@ jobs:
           name: tinypdf-windows-x64-candidate
           path: dist/candidate/
           if-no-files-found: error
+
+  release:
+    if: github.event_name == 'push' && github.ref_type == 'tag'
+    needs: [audit, windows]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7.0.0
+        with:
+          name: tinypdf-windows-x64-candidate
+          path: packages
+      - name: Publish Windows preview
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          cd packages
+          assets=(TinyPDF-Setup.exe TinyPDF.msi TinyPDF-win-x64.zip)
+          sed -i 's/\r$//' SHA256SUMS.txt
+          sha256sum --check SHA256SUMS.txt
+          sha256sum "${assets[@]}" > SHA256SUMS.txt
+          if gh release view "$GITHUB_REF_NAME" --json isDraft --jq .isDraft > release-state.txt 2>/dev/null; then
+            test "$(cat release-state.txt)" = false
+            exit
+          fi
+          gh release create "$GITHUB_REF_NAME" "${assets[@]}" SHA256SUMS.txt \
+            --verify-tag --prerelease --latest=false --title "TinyPDF ${GITHUB_REF_NAME#v}" \
+            --notes-from-tag

@@ -210,6 +210,7 @@ impl App {
         let rotation = tab.reading.rotation;
         match phase {
             "down" => {
+                self.stop_wheel_motion();
                 self.drag = Some(Drag {
                     id,
                     page,
@@ -284,6 +285,24 @@ impl App {
                 crate::platform::set_caption_theme(ui.window(), self.settings.dark);
                 self.save_later();
                 return;
+            }
+            command
+                if let Some(renderer) = command
+                    .strip_prefix("renderer-")
+                    .and_then(crate::pdf::Renderer::from_id) =>
+            {
+                if self.settings.renderer != renderer {
+                    self.settings.renderer = renderer;
+                    self.cache.clear();
+                    self.thumbnails.clear();
+                    self.failed.clear();
+                    self.render_tab = 0;
+                    self.rebuild_rail(ui);
+                    self.sync_settings(ui);
+                    ui.set_status_text(format!("PDF renderer: {}", renderer.label()).into());
+                    self.refresh(ui, true);
+                    self.save_later();
+                }
             }
             "settings-session"
             | "settings-fit"
@@ -465,22 +484,7 @@ impl App {
             "undo" | "redo" => self.send_edit(id, Command::Undo(id, command == "redo")),
             "save" | "save-as" => self.save_document(ui, index, command == "save-as"),
             #[cfg(windows)]
-            "print" => {
-                let tab = &self.tabs[index];
-                match crate::platform::PrintJob::choose(None, count as u32, page as u32) {
-                    Ok(Some(job)) => {
-                        ui.set_status_text("Printing…".into());
-                        self.worker.send(Command::Print(
-                            id,
-                            job,
-                            title(&tab.path),
-                            tab.reading.rotation,
-                        ));
-                    }
-                    Ok(None) => {}
-                    Err(error) => self.ask(ui, Prompt::Message, "Print failed", &error),
-                }
-            }
+            "print" => self.open_print(ui, index),
             "reading-continuous" | "reading-single" | "reading-spread" => {
                 let mode = match command {
                     "reading-single" => Mode::Single,

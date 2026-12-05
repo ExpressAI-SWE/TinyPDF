@@ -1,3 +1,4 @@
+use crate::pdf::Renderer;
 use serde::{Deserialize, Serialize};
 use std::{
     env, fs,
@@ -79,6 +80,7 @@ pub struct Settings {
     pub default_zoom: Zoom,
     pub default_mode: Mode,
     pub memory_saver: bool,
+    pub renderer: Renderer,
     pub pen_color: String,
     pub pen_width: f32,
     pub automatic_updates: bool,
@@ -97,6 +99,7 @@ impl Default for Settings {
             default_zoom: Zoom::FitPage,
             default_mode: Mode::Continuous,
             memory_saver: false,
+            renderer: Renderer::default(),
             pen_color: "#e65761".into(),
             pen_width: 3.,
             automatic_updates: false,

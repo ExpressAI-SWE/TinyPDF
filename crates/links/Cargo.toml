@@ -1,0 +1,10 @@
+[package]
+name = "tinypdf-links"
+version = "1.0.0-beta.2"
+edition = "2024"
+publish = false
+
+[dependencies]
+tempfile = "=3.27.0"
+ureq = { version = "=3.5.2", default-features = false, features = ["rustls"] }
+url = "=2.5.8"

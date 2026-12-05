@@ -30,6 +30,7 @@ function Test-Reader([string] $Directory) {
     $reader = Join-Path $Directory 'tinypdf.exe'
     $version = (Get-Item -LiteralPath $reader).VersionInfo.ProductVersion
     if (-not $version) { throw 'The installed executable lacks version metadata.' }
+    & (Join-Path $PSScriptRoot 'test-native-modules.ps1') -Executable $reader -ProbeOnly
     & (Join-Path $PSScriptRoot 'bench-pdfium.ps1') -Executable $reader -Pdf $pdf -Runs 3 |
         Set-Content -LiteralPath (Join-Path $logs "$Installer-reader.json")
 }

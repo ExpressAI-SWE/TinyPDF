@@ -12,22 +12,26 @@ cargo build --release --locked
 cargo test --locked
 ```
 
-Use **+** or **Ctrl+T** to open a home tab. Open or drop a PDF there to fill it. **Ctrl+Tab** and **Ctrl+Shift+Tab** switch tabs. Each PDF keeps its own reading position. Use the toolbar arrows or enter a page number to navigate. Use **View** for page modes and fit options. Save, Print, Rotate and OCR are in **More**.
+Use **+** or **Ctrl+T** to open a home tab. Open or drop a PDF there to fill it. **Ctrl+Tab** and **Ctrl+Shift+Tab** switch tabs. Each PDF keeps its own reading position. Use the toolbar arrows or enter a page number to navigate. Use **View** for page modes and fit options. Save and Save As are at the top of **More**.
+
+On Windows, choose **Print** in the workspace header or press **Ctrl+P**. The TinyPDF panel shows a preview of each PDF page, the installed printers, a page range, and the copy count. Leave **Pages** blank to print the whole document. **Microsoft Print to PDF** opens a file chooser for the output path.
 
 Use **Open PDF link** or **Ctrl+L** to open a direct HTTP or HTTPS link. TinyPDF downloads up to 128 MiB in the background. Local PDFs work offline. Use **Save As** to keep a permanent copy of a downloaded PDF.
 
 On Windows, install TinyPDF and open **Settings > Windows Default apps** in TinyPDF. Search for TinyPDF in Windows Settings and select it for `.pdf`. Windows keeps your existing selection until you change it.
 
-Open **Settings** to change the interface theme, choose whether to restore tabs, and set the default layout and fit for PDFs TinyPDF has not seen before. Previously opened files use their saved positions and view settings. **Memory saver** reduces the raster cache reserve and skips nearby-page prefetch. Visible pages still render at their usual resolution. PDF page colors stay as rendered by PDFium.
+Open **Settings** to change the interface theme, choose whether to restore tabs, and set the default layout and fit for PDFs TinyPDF has not seen before. Previously opened files use their saved positions and view settings. **Memory saver** reduces the raster cache reserve from 24 MiB to 2 MiB and skips nearby-page prefetch. Visible pages still render at their usual resolution and may use more memory than the reserve.
+
+**Settings → PDF renderer** switches the open reader immediately and saves your choice for future sessions. PDFium is the default. **pdfium-render** and **PDFium-rs (Firecrawl)** use alternate Rust bindings to the same bundled PDFium engine. **Hayro** and **pdf2** use Rust rasterizers, with a status message when TinyPDF falls back to PDFium for forms, edited pages, oversized inputs, or reported rendering failures. The version of pdf2 compatible with TinyPDF's current toolchain is experimental and can fall back for unsupported content. TinyPDF uses PDFium for document opening, search, selection, annotations, OCR, and printing in every mode.
 
 Use **More > View page text** to open selectable native PDF text in a text field. On Windows, **Read page aloud** uses the installed Windows voice for the current page, and **Stop reading** stops playback. Select native PDF text and press **Ctrl+C**. On Windows, open **More** and choose **Extract page text (OCR)** or **Select area for OCR**. Area OCR uses a drag rectangle. OCR uses an installed Windows recognition language and runs on your device.
 
 ## Package
 
-`./scripts/package.ps1` builds the host target and writes a portable archive to `dist/`. Use `-Binary` to package an existing release executable. The archive includes PDFium and its notices. Extract it before starting TinyPDF. Use a fresh output directory for each build.
+`./scripts/package.ps1` builds the host target and writes a portable archive to `dist/`. Use `-Binary` to package an existing release executable. Windows packages include the matching `tinypdf_printing.dll` alongside the reader and PDFium. The packager uses the DLL beside the supplied executable or the file supplied with `-PrintingModule`. Sign the executable and DLL before packaging if distributing signed binaries. Extract the portable archive before starting TinyPDF. Use a fresh output directory for each build.
 
 ```powershell
-$releaseDir = './dist/1.0.0-beta.1-win-x64-local'
+$releaseDir = './dist/tinypdf-win-x64-local'
 ./scripts/package.ps1 -Target x86_64-pc-windows-msvc -Binary ./target/release/tinypdf.exe `
   -MakeNsi 'C:/path/to/makensis.exe' -OutputDirectory $releaseDir
 $portable = Join-Path $releaseDir 'TinyPDF-win-x64.zip'
@@ -37,7 +41,7 @@ $portable = Join-Path $releaseDir 'TinyPDF-win-x64.zip'
 
 Both `TinyPDF-Setup.exe` and `TinyPDF.msi` install per user and run offline. NSIS 3.13 adds a Start Menu shortcut, offers a desktop shortcut, and registers TinyPDF under **Open with**. Use `/S` for unattended NSIS installation. Close TinyPDF before upgrading. The MSI creates a **TinyPDF (MSI)** Start Menu shortcut. Use `msiexec.exe /i TinyPDF.msi /qn /norestart` for unattended MSI installation. Use the entry in **Installed apps** to remove either package.
 
-The Windows SDK builds the standalone `TinyPDF.msix`. Omit `-Standalone` to build the x64 bundle. Supply `-Publisher`, `-SignTool`, and `-CertificateThumbprint` to sign with a trusted certificate whose subject exactly matches the package publisher. Verify the signature with `signtool verify /pa TinyPDF.msix`, then use App Installer or `Add-AppxPackage -Path ./TinyPDF.msix`. Keep the identity and publisher consistent for upgrades. [Microsoft MSIX signing guide](https://learn.microsoft.com/windows/msix/package/sign-msix-package-guide)
+The Windows SDK builds the standalone `TinyPDF.msix`. Omit `-Standalone` to build the x64 bundle. Supply `-Publisher`, `-SignTool`, and `-CertificateThumbprint` to sign with a trusted certificate whose subject exactly matches the package publisher. The package signature covers the DLL in the payload. Verify the signature with `signtool verify /pa TinyPDF.msix`, then use App Installer or `Add-AppxPackage -Path ./TinyPDF.msix`. Keep the identity and publisher consistent for upgrades. [Microsoft MSIX signing guide](https://learn.microsoft.com/windows/msix/package/sign-msix-package-guide)
 
 The scripts report SHA-256 hashes for the packages they build. See the [release report](RELEASE.md) for validation results and remaining release gates.
 
@@ -46,6 +50,18 @@ The scripts report SHA-256 hashes for the packages they build. See the [release 
 TinyPDF displays Slint attribution in its About screen. Review dependency notices before distributing packages. [Slint licensing options](https://slint.dev/terms-and-conditions)
 
 The packaging scripts use checksum-verified PDFium 159.0.8152.0. [Pinned PDFium release](https://github.com/bblanchon/pdfium-binaries/releases/tag/chromium%2F8152)
+
+## Native modules
+
+The Rust workspace keeps the document model and raster backends in `tinypdf-pdf`, linked PDF downloads in `tinypdf-links`, and Windows OCR and speech in `tinypdf-read-tools`. OCR and speech start on request. The PDFium backends rasterize the active document directly. Hayro and pdf2 read from the same open file, and the document worker continues to own edits and Save As.
+
+Windows printer discovery and spooling live in `tinypdf-printing`. The reader's module manager loads it when the print panel first requests printers. It checks the exact ABI version and resolves every required export before invoking a feature entry point. A failed load leaves the manager ready to retry. A successful load stays mapped until the process exits so outstanding jobs can finish on the document worker. The reader can open and render PDFs if the printing DLL is missing or damaged.
+
+The manager uses a fixed filename beside the executable and restricts dependency resolution to Windows system directories. The executable directory is the trust boundary. Keep the portable installation in a directory controlled by the person running it. The loader uses the package's trusted files and ABI check. Signature verification belongs to the package or distribution workflow. [Windows DLL search rules](https://learn.microsoft.com/en-us/windows/win32/dlls/dynamic-link-library-search-order)
+
+The `tinypdf-module-abi` crate defines the C interface. Printer names are copied into the reader during enumeration. The reader lends the document, job settings, and UTF-16 strings for the synchronous spool call. Rendering callbacks borrow the printer device and raster buffer. The DLL creates and destroys those resources on the document worker. Error text goes into caller-provided UTF-8 buffers. Both sides contain panics at the boundary, and the print job aborts before resources are released if a page fails.
+
+Develop PDF editing as its own on-demand module when it is implemented. Use the same pattern for conversion, advanced document manipulation, and any expanded OCR engine. Before adding a DLL, compare the same implementation linked statically and dynamically. Compare launch, working set, private memory, commit, first-use latency, and total runtime payload. Favor the measured option for the reader's workload. Keep PDFium and other shared document state under one owner.
 
 ## Measure on Windows
 

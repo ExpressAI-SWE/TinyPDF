@@ -2,8 +2,10 @@
 
 mod app;
 mod layout;
-mod links;
-mod pdf;
+use tinypdf_links as links;
+use tinypdf_pdf as pdf;
+#[cfg(windows)]
+mod modules;
 mod platform;
 mod storage;
 mod worker;
@@ -22,8 +24,12 @@ fn main() -> std::process::ExitCode {
     #[cfg(windows)]
     let use_dialog = first
         .as_deref()
-        .is_none_or(|arg| arg != "--benchmark" && arg != "--timing");
+        .is_none_or(|arg| arg != "--benchmark" && arg != "--timing" && arg != "--benchmark-print");
     let result = match first.as_deref().and_then(|arg| arg.to_str()) {
+        #[cfg(windows)]
+        Some("--benchmark-print") if args.next().is_none() => {
+            modules::benchmark_print().map_err(Into::into)
+        }
         Some("--benchmark") => match args.next() {
             Some(path) if args.next().is_none() => benchmark(Path::new(&path)),
             _ => Err("Usage: tinypdf --benchmark <document.pdf>".into()),

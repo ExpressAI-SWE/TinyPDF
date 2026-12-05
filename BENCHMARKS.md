@@ -1,5 +1,66 @@
 # Windows x64 benchmark
 
+## Scroll repaint and scan tile prefetch
+
+On December 2, 2026, the previous portable build and the updated release build each ran the Windows desktop checks in both comparison orders. At 100% zoom on the 119,288,725-byte scan, each run scrolled across the first page's raster tile boundary three times in fresh processes. The check measured the time from the final wheel event until the newly exposed screen region matched its settled pixels.
+
+| Desktop check | Previous build | Updated build |
+| --- | ---: | ---: |
+| Next tile at 100% zoom, median per run | 62–79 ms | 39–40 ms |
+| Ten sequential scan page turns, median per run | 156–212 ms | 156 ms |
+| Jump to an uncached page in the 112 MB USGS PDF | 280–341 ms | 308–313 ms |
+| Reader CPU time during 320 rapid wheel events | 1.30–1.45 s | 1.08–1.31 s |
+
+Both builds returned to a pixel-identical reference page after each rapid-scroll run. The updated build shifts existing page and tile positions using a shared viewport offset and prefetches the closest offscreen tile row within the existing raster cache budget. The strongest improvement was at tile boundaries. Sequential page turns varied with run order, and the cold jump showed no consistent improvement. These checks measure screen updates and CPU time. They do not measure displayed frame rate.
+
+## In-app print preview and native printer module
+
+Three alternating runs per build used the same 501-page text PDF and fresh profiles on December 2, 2026. The benchmark compared the same in-app printing implementation linked statically and loaded as a DLL. The file-system cache was uncontrolled.
+
+| Median metric | Static printing | On-demand DLL |
+| --- | ---: | ---: |
+| Empty window startup | 31.0 ms | 31.9 ms |
+| Reading window startup | 26.0 ms | 34.0 ms |
+| First PDF tile | 47.9 ms | 52.8 ms |
+| First print call, including printer enumeration | 22.24 ms | 23.99 ms |
+| Empty working set | 28.26 MiB | 27.91 MiB |
+| Empty private working set | 8.23 MiB | 8.13 MiB |
+| Empty private commit | 9.14 MiB | 9.02 MiB |
+| Reading working set | 38.38 MiB | 38.02 MiB |
+| Reading private working set | 16.25 MiB | 16.12 MiB |
+| Reading private commit | 17.61 MiB | 17.45 MiB |
+| Runtime files | 22,590,976 bytes | 22,819,328 bytes |
+
+The DLL build saved about 0.35 MiB of working set during ordinary use and had no mapped print module in any startup or reading sample. It added 223 KiB to the runtime files and roughly 1.75 ms to the median printer-enumeration probe. The default Windows build uses the DLL for its smaller resident footprint and independent failure handling. The static comparison build remains available. The three fresh DLL-build launch samples for each workload were below 45 ms. Reboot-cold startup remains unmeasured.
+
+The DLL build's median stationary CPU was 0% of one core in both workloads. Windows returned no matching GPU utilization counter. The 5 MiB idle and 25 MiB reading working-set targets remain unmet. Presented frame rate was outside the scope of these measurements.
+
+The final portable build populated the in-app preview and printer list in 213 ms in one desktop check. The same build printed pages 2–3 through Microsoft Print to PDF. TinyPDF reopened and rendered the two-page output. The packaged runtime files total 22,820,864 bytes and the portable ZIP is 11,267,855 bytes.
+
+To repeat a same-source comparison, build with `cargo build --release --locked` and copy the executable, PDFium, and printing DLL to a dedicated directory. Then build with `cargo build --release --locked --features static-print` and copy the executable and PDFium to another directory. Run `scripts/bench-native-modules.ps1` with both executable paths and the same local PDF. Pass `-BaselineExecutable` to include an older reader.
+
+## Initial printing module comparison
+
+On December 2, 2026, five fresh processes per variant ran each workload on the same Windows x64 desktop. Each process used a fresh profile, a one-second warmup, and a two-second stationary sample. The same three-page local fixture ran in every reading sample. The static and DLL variants were built from the same module implementation before the toolbar redesign. The original reader used an abort-on-panic release profile. Both refactored variants used unwinding so each side could contain panics at the native ABI.
+
+| Variant | Empty window (median) | Reading window (median) | First PDF tile (median) | First print call (median) | Executable and runtime libraries |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Original reader | 61.3 ms | 70.0 ms | 135.7 ms | — | 19,706,368 bytes |
+| Refactored, static printing | 44.0 ms | 33.2 ms | 48.1 ms | 0.018 ms | 22,219,776 bytes |
+| Refactored, printing DLL | 36.2 ms | 46.5 ms | 75.6 ms | 1.64 ms | 22,443,520 bytes |
+
+| Variant | Empty working set | Empty private resident | Empty private commit | Reading working set | Reading private resident | Reading private commit |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Original reader | 27.68 MiB | 8.17 MiB | 9.02 MiB | 36.84 MiB | 15.46 MiB | 16.77 MiB |
+| Refactored, static printing | 27.83 MiB | 8.13 MiB | 8.96 MiB | 37.24 MiB | 15.50 MiB | 16.82 MiB |
+| Refactored, printing DLL | 27.70 MiB | 8.09 MiB | 8.93 MiB | 34.77 MiB | 13.05 MiB | 14.01 MiB |
+
+Windows reported no matching GPU process counters. The DLL build's median stationary CPU was 0% of one core when empty and 0.72% with the PDF open. The DLL was absent from every startup and reading process module list. The DLL build's launch samples ranged from 29.5 to 188.2 ms. These are fresh processes with uncontrolled filesystem caches. One original baseline launch before the comparison took 570.4 ms.
+
+The initial first-print probe measured module loading, ABI validation, and entry into the print code with an empty document. It excluded the then-current Windows dialog and spooler. Dynamic samples ranged from 1.44 to 1,691.70 ms. The DLL option cost 223,744 bytes of runtime payload versus static printing. The idle memory difference was small, and sample variation limits how much of the reading difference can be attributed to the DLL.
+
+The 5 MiB idle and 25 MiB reading targets remain unmet when measured by total working set. The reading workload was below 25 MiB in both private resident memory and private commit. The run did not measure reboot-cold startup, GPU utilization, or presented frame rate.
+
 ## Memory after switching away from a scan
 
 In two runs per build on November 19, 2026, TinyPDF visited all 13 pages of the same 119,288,725-byte image PDF, switched to the 501-page text fixture, and sampled process-private memory about one second later. Both builds used matching window sizes and default settings. Median private memory with the scan in the background fell from 22.9 MiB to 14.3 MiB. The change recycles native caches for eligible unedited documents after the new tab has rendered.

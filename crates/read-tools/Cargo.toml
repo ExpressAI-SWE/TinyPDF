@@ -1,0 +1,9 @@
+[package]
+name = "tinypdf-read-tools"
+version = "1.0.0-beta.2"
+edition = "2024"
+publish = false
+
+[target.'cfg(windows)'.dependencies]
+tinypdf-pdf = { path = "../pdf" }
+windows = { version = "=0.62.2", features = ["Graphics_Imaging", "Media_Ocr", "Storage_Streams", "Win32_System_WinRT", "Win32_System_Com", "Win32_Media_Speech"] }

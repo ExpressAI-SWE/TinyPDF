@@ -2,32 +2,38 @@ import { LineEdit } from "std-widgets.slint";
 
 export global ReaderColors {
     in property <bool> dark;
-    out property <color> background: dark ? #181a1e : #e4eaf0;
-    out property <color> header: dark ? #22252a : #eef3f7;
-    out property <color> surface: dark ? #292d33 : #fcfdff;
-    out property <color> raised: dark ? #373d46 : #e1eaf3;
-    out property <color> border: dark ? #474f5a : #c8d3de;
-    out property <color> ink: dark ? #edf4fa : #202d3a;
-    out property <color> muted: dark ? #b5c5d5 : #4e6276;
-    out property <color> accent: dark ? #31699a : #245782;
-    out property <color> accent-ink: #ffffff;
-    out property <color> selected: dark ? #304d69 : #dceaf7;
-    out property <color> focus: dark ? #8fc6fa : #1f6aaa;
-    out property <color> page-pending: dark ? #41464f : #dfe6ed;
-    out property <color> button: dark ? #30353d : #f5f8fb;
-    out property <color> button-pressed: dark ? #233c54 : #cadcf0;
+    out property <color> background: dark ? #171b22 : #e7edf4;
+    out property <color> header: dark ? #1c2028 : #f3f6f8;
+    out property <color> surface: dark ? #242c37 : #ffffff;
+    out property <color> raised: dark ? #303b49 : #e4edf7;
+    out property <color> border: dark ? #3d495a : #ccd7e4;
+    out property <color> ink: dark ? #eef4fb : #202d3a;
+    out property <color> muted: dark ? #b2c4d5 : #4e6276;
+    out property <color> accent: dark ? #8ec8ff : #245782;
+    out property <color> accent-line: dark ? #8ec8ff : #306b9f;
+    out property <color> page-edge: dark ? #3a4658 : #c7d4e3;
+    out property <color> accent-ink: dark ? #172435 : #ffffff;
+    out property <color> selected: dark ? #293d52 : #dceaf7;
+    out property <color> focus: dark ? #a9d6ff : #1f6aaa;
+    out property <color> page-pending: dark ? #394352 : #dfe6ed;
+    out property <color> toolbar-group: dark ? #1b222c : #edf2f8;
+    out property <color> button: dark ? #2c3644 : #f5f8fb;
+    out property <color> button-pressed: dark ? #304b66 : #cadcf0;
     out property <color> button-pressed-border: dark ? #6c94b8 : #5481aa;
-    out property <color> accent-hover: dark ? #397bb2 : #2c6597;
-    out property <color> accent-pressed: dark ? #27577f : #1b4264;
+    out property <color> accent-hover: dark ? #a6d6ff : #2c6597;
+    out property <color> accent-pressed: dark ? #79b3eb : #1b4264;
 }
 
 export component ToolButton inherits Rectangle {
     in property <string> label;
     in property <string> name: label;
+    in property <length> leading-space;
+    in property <length> trailing-space;
     in property <bool> selected;
     in property <bool> primary;
     in property <bool> quiet;
     in property <bool> square;
+    in property <bool> emphasized-glyph;
     in property <bool> usable: true;
     in property <length> control-height: 36px;
     in property <TextHorizontalAlignment> text-align: center;
@@ -36,16 +42,16 @@ export component ToolButton inherits Rectangle {
     property <bool> pressed: root.usable && (touch.pressed || root.space-held);
 
     min-width: min(root.control-height, 40px);
-    preferred-width: root.square ? root.control-height : caption.preferred-width + 20px;
+    preferred-width: root.square ? root.control-height : caption.preferred-width + 20px + root.leading-space + root.trailing-space;
     min-height: min(root.control-height, 36px);
     preferred-height: root.control-height;
     horizontal-stretch: 0;
-    border-radius: min(10px, self.height / 4);
+    border-radius: min(8px, self.height / 4);
     border-width: 1px;
     border-color: keyboard.has-focus && root.usable ? ReaderColors.focus
         : root.pressed && !root.primary ? ReaderColors.button-pressed-border
-        : (root.primary || (root.quiet && !root.selected)) ? transparent
-        : !root.usable ? ReaderColors.border.transparentize(0.5) : ReaderColors.border;
+        : (root.primary || root.quiet) ? transparent
+        : !root.usable ? transparent : ReaderColors.border;
     background: !root.usable ? transparent
         : root.primary ? (root.pressed ? ReaderColors.accent-pressed : touch.has-hover ? ReaderColors.accent-hover : ReaderColors.accent)
         : root.pressed ? ReaderColors.button-pressed
@@ -60,13 +66,13 @@ export component ToolButton inherits Rectangle {
     changed usable => { if (!root.usable) { root.space-held = false; } }
 
     caption := Text {
-        x: 8px;
+        x: 8px + root.leading-space;
         y: root.pressed ? 1px : 0px;
-        width: parent.width - 16px;
+        width: parent.width - 16px - root.leading-space - root.trailing-space;
         height: parent.height;
         text: root.label;
         color: !root.usable ? ReaderColors.muted.transparentize(0.27) : root.primary ? ReaderColors.accent-ink : ReaderColors.ink;
-        font-size: 13px;
+        font-size: root.emphasized-glyph ? 19px : 13px;
         font-weight: root.selected || root.primary ? 650 : 500;
         vertical-alignment: center;
         horizontal-alignment: root.text-align;
@@ -115,6 +121,45 @@ export component ToolButton inherits Rectangle {
     }
 }
 
+export component ToolbarGroup inherits Rectangle {
+    border-radius: 10px;
+    background: ReaderColors.toolbar-group;
+    border-width: 1px;
+    border-color: ReaderColors.border;
+    horizontal-stretch: 0;
+    height: 42px;
+}
+
+export component ToolbarIcon inherits Path {
+    x: 8px;
+    width: 16px;
+    height: 16px;
+    viewbox-width: 16;
+    viewbox-height: 16;
+    stroke: ReaderColors.muted;
+    stroke-width: 1.4px;
+    fill: transparent;
+}
+
+export component MenuAction inherits ToolButton {
+    in property <string> shortcut;
+    quiet: true;
+    control-height: 34px;
+    text-align: left;
+    trailing-space: root.shortcut == "" ? 0px : shortcut-label.preferred-width + 8px;
+
+    shortcut-label := Text {
+        x: parent.width - self.width - 8px;
+        width: self.preferred-width;
+        height: parent.height;
+        text: root.shortcut;
+        color: ReaderColors.muted;
+        font-size: 11px;
+        vertical-alignment: center;
+        accessible-role: none;
+    }
+}
+
 export component Entry inherits LineEdit {
     in property <string> name;
     preferred-height: 34px;
@@ -135,10 +180,10 @@ export component FileMark inherits Rectangle {
     Rectangle {
         width: parent.width * 0.43;
         height: parent.height * 0.56;
-        border-color: ReaderColors.accent;
+        border-color: ReaderColors.accent-line;
         border-width: 1.4px;
         border-radius: 2px;
-        Rectangle { width: parent.width * 0.43; height: 1px; y: parent.height * 0.45; background: ReaderColors.accent; }
-        Rectangle { width: parent.width * 0.43; height: 1px; y: parent.height * 0.65; background: ReaderColors.accent; }
+        Rectangle { width: parent.width * 0.43; height: 1px; y: parent.height * 0.45; background: ReaderColors.accent-line; }
+        Rectangle { width: parent.width * 0.43; height: 1px; y: parent.height * 0.65; background: ReaderColors.accent-line; }
     }
 }

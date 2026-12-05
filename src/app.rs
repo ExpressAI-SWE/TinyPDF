@@ -21,13 +21,16 @@ use std::{
 
 #[path = "feedback.rs"]
 mod feedback;
+#[cfg(windows)]
+#[path = "print_controls.rs"]
+mod print_controls;
 #[path = "reader_controls.rs"]
 mod reader_controls;
 #[path = "reader_view.rs"]
 mod reader_view;
 
 const MAX_TABS: usize = 32;
-const RASTER_CACHE_BYTES: usize = 6 * 1024 * 1024;
+const RASTER_CACHE_BYTES: usize = 24 * 1024 * 1024;
 
 thread_local! {
     static APP: RefCell<Option<App>> = const { RefCell::new(None) };
@@ -88,6 +91,10 @@ pub fn run(
         render_visible: 0,
         drag: None,
         prompt: None,
+        #[cfg(windows)]
+        print: None,
+        #[cfg(windows)]
+        next_print_token: 0,
         downloading: false,
         fullscreen: false,
         leaving: false,
@@ -97,10 +104,15 @@ pub fn run(
         fullscreen_timer: Timer::default(),
         layout_timer: Timer::default(),
         render_retry_timer: Timer::default(),
+        scroll_timer: Timer::default(),
+        wheel_timer: Timer::default(),
+        wheel_motion: None,
         clipboard: None,
         show_timing,
     };
     APP.with(|state| state.replace(Some(app)));
+    #[cfg(windows)]
+    print_controls::connect(&ui);
     ui.on_command(|command| {
         with_ui(|app, ui| app.command(ui, command.as_str()));
     });
@@ -158,6 +170,9 @@ pub fn run(
     ui.on_wheel(|x, y, zoom| {
         with_ui(|app, ui| app.wheel(ui, x, y, zoom));
     });
+    ui.on_document_wheel(|x, y, zoom| {
+        with_ui(|app, ui| app.document_wheel(ui, x, y, zoom));
+    });
     ui.on_page_pointer(|page, phase, x, y| {
         if x.is_finite() && y.is_finite() {
             with_ui(|app, ui| {
@@ -201,7 +216,7 @@ pub fn run(
     });
     ui.window().on_close_requested(|| {
         with_ui(|app, ui| {
-            if app.prompt.is_some() || ui.get_password_requested() {
+            if app.prompt.is_some() || ui.get_password_requested() || ui.get_print_open() {
                 return CloseRequestResponse::KeepWindowShown;
             }
             if app.tabs.iter().any(|tab| tab.saving || tab.pending > 0) {
@@ -379,6 +394,10 @@ struct App {
     render_visible: usize,
     drag: Option<Drag>,
     prompt: Option<Prompt>,
+    #[cfg(windows)]
+    print: Option<print_controls::PrintSession>,
+    #[cfg(windows)]
+    next_print_token: u64,
     downloading: bool,
     fullscreen: bool,
     leaving: bool,
@@ -388,6 +407,9 @@ struct App {
     fullscreen_timer: Timer,
     layout_timer: Timer,
     render_retry_timer: Timer,
+    scroll_timer: Timer,
+    wheel_timer: Timer,
+    wheel_motion: Option<reader_view::WheelMotion>,
     clipboard: Option<arboard::Clipboard>,
     show_timing: Option<Instant>,
 }
@@ -649,6 +671,7 @@ impl App {
         ui.set_default_fit_width(self.settings.default_zoom == Zoom::FitWidth);
         ui.set_default_reading_mode(self.settings.default_mode.label().into());
         ui.set_memory_saver(self.settings.memory_saver);
+        ui.set_pdf_renderer(self.settings.renderer.id().into());
     }
 
     fn sync(&self, ui: &MainWindow) {
@@ -894,6 +917,7 @@ mod tests {
     fn annotation_fallback_uses_only_the_matching_older_tile() {
         let tile = Raster {
             tab: 1,
+            renderer: crate::pdf::Renderer::Pdfium,
             page: 0,
             rotation: 0,
             revision: 1,
@@ -929,6 +953,7 @@ mod tests {
     fn shrinking_and_inserting_protect_the_incoming_viewport() {
         let retained = Raster {
             tab: 1,
+            renderer: crate::pdf::Renderer::Pdfium,
             page: 1,
             rotation: 0,
             revision: 0,

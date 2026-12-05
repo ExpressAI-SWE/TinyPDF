@@ -17,6 +17,10 @@ use std::{
 
 use libloading::Library;
 
+mod rasterizer;
+use rasterizer::NativeRasterizer;
+pub use rasterizer::{RasterRequest, Rasterizer, Renderer};
+
 type Raw = *mut c_void;
 type Close = unsafe extern "system" fn(Raw);
 const ANNOT: c_int = 0x01;
@@ -296,10 +300,13 @@ macro_rules! pdfium_bindings {
         struct Bindings {
             $($(#[$attribute])* $name: $signature,)*
             _library: Library,
+            path: PathBuf,
+            pdfium_render: std::cell::OnceCell<Result<Box<dyn pdfium_render::prelude::PdfiumLibraryBindings>, String>>,
+            pdfium_rs: std::cell::OnceCell<Result<Box<firecrawl_pdfium::sys::Bindings>, String>>,
         }
 
         impl Bindings {
-            fn load(path: &Path) -> Result<Self, PdfError> {
+            fn library(path: &Path) -> Result<Library, PdfError> {
                 // Load only the bundled library or an explicitly configured absolute path.
                 #[cfg(not(windows))]
                 let loaded = unsafe { Library::new(path) };
@@ -313,12 +320,19 @@ macro_rules! pdfium_bindings {
                         LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32)
                         .map(Library::from)
                 };
-                let library = loaded
-                    .map_err(|error| PdfError::Library(format!("{}: {error}", path.display())))?;
+                loaded.map_err(|error| PdfError::Library(format!("{}: {error}", path.display())))
+            }
+
+            fn load(path: &Path) -> Result<Self, PdfError> {
+                let path = path.canonicalize()?;
+                let library = Self::library(&path)?;
                 Ok(Self {
                     $($(#[$attribute])* $name: *unsafe { library.get::<$signature>($symbol) }
                         .map_err(|error| PdfError::Library(format!("{}: {error}", path.display())))?,)*
                     _library: library,
+                    path,
+                    pdfium_render: std::cell::OnceCell::new(),
+                    pdfium_rs: std::cell::OnceCell::new(),
                 })
             }
         }
@@ -543,32 +557,37 @@ unsafe extern "C" fn read_file(
     }
     // PDFium supplies a writable size-byte buffer and calls this only during file access.
     let source = unsafe { &*context.cast::<FileSource>() };
-    let file = &source.file;
     let bytes = unsafe { std::slice::from_raw_parts_mut(output, size) };
     #[allow(clippy::unnecessary_cast)] // Windows unsigned long is 32-bit.
     let offset = offset as u64;
-    #[cfg(unix)]
-    let read = std::os::unix::fs::FileExt::read_exact_at(file, bytes, offset).is_ok();
-    #[cfg(windows)]
-    let read = {
-        use std::os::windows::fs::FileExt;
-        let mut filled = 0;
-        while filled < bytes.len() {
-            match file.seek_read(&mut bytes[filled..], offset + filled as u64) {
-                Ok(0) => break,
-                Ok(count) => filled += count,
-                Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
-                Err(_) => break,
-            }
-        }
-        filled == bytes.len()
-    };
+    let read = read_at(&source.file, bytes, offset).is_ok();
     if read {
         source
             .bytes_read
             .set(source.bytes_read.get().saturating_add(size as u64));
     }
     c_int::from(read)
+}
+
+fn read_at(file: &File, bytes: &mut [u8], offset: u64) -> io::Result<()> {
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::FileExt::read_exact_at(file, bytes, offset)
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::FileExt;
+        let mut filled = 0;
+        while filled < bytes.len() {
+            match file.seek_read(&mut bytes[filled..], offset + filled as u64) {
+                Ok(0) => return Err(io::ErrorKind::UnexpectedEof.into()),
+                Ok(count) => filled += count,
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                Err(error) => return Err(error),
+            }
+        }
+        Ok(())
+    }
 }
 
 unsafe extern "C" fn write_file(
@@ -787,6 +806,7 @@ fn native_file_length(length: u64) -> Result<c_ulong, PdfError> {
 }
 
 struct NativeDocument {
+    raster_page: RefCell<Option<(c_int, Rc<Handle>)>>,
     forms: Option<FormEnvironment>,
     handle: Handle,
 }
@@ -824,12 +844,16 @@ impl NativeDocument {
         } else {
             None
         };
-        Ok(Self { forms, handle })
+        Ok(Self {
+            raster_page: RefCell::default(),
+            forms,
+            handle,
+        })
     }
 }
 
 struct LoadedPage<'a> {
-    handle: Handle,
+    handle: Rc<Handle>,
     document: Ref<'a, NativeDocument>,
 }
 
@@ -870,7 +894,35 @@ impl Document<'_> {
         let document = self.native.borrow();
         let raw = unsafe { (self.api.load_page)(document.handle.raw, index) };
         let handle = Handle::new(raw, self.api.close_page, "PDFium could not load this page.")?;
-        Ok(LoadedPage { handle, document })
+        Ok(LoadedPage {
+            handle: Rc::new(handle),
+            document,
+        })
+    }
+
+    fn load_raster_page(&self, index: c_int) -> Result<LoadedPage<'_>, PdfError> {
+        let document = self.native.borrow();
+        let cached = document
+            .raster_page
+            .borrow()
+            .as_ref()
+            .filter(|(page, _)| *page == index)
+            .map(|(_, handle)| handle.clone());
+        if let Some(handle) = cached {
+            return Ok(LoadedPage { handle, document });
+        }
+        document.raster_page.borrow_mut().take();
+        drop(document);
+        let page = self.load_page(index as u32)?;
+        // Reuse PDFium's parsed page and image cache across adjacent tiles.
+        page.document
+            .raster_page
+            .replace(Some((index, page.handle.clone())));
+        Ok(page)
+    }
+
+    pub fn release_raster_page(&self) {
+        self.native.borrow().raster_page.borrow_mut().take();
     }
 
     pub fn recycle_stream_cache(&self, budget: u64) {
@@ -994,6 +1046,28 @@ impl Document<'_> {
         include_coordinates: bool,
         cancel: T,
     ) -> Result<Option<PageCoordinates>, PdfError> {
+        self.render_native_region(
+            page,
+            region,
+            rotation,
+            output,
+            include_coordinates,
+            cancel,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn render_native_region<T: Fn() -> bool>(
+        &self,
+        page: u32,
+        region: RenderRegion,
+        rotation: u8,
+        output: &mut [u8],
+        include_coordinates: bool,
+        cancel: T,
+        rasterizer: Option<NativeRasterizer<'_>>,
+    ) -> Result<Option<PageCoordinates>, PdfError> {
         let RenderRegion {
             x,
             y,
@@ -1002,31 +1076,12 @@ impl Document<'_> {
             full_width,
             full_height,
         } = region;
-        let stride = width.checked_mul(4).filter(|n| *n <= c_int::MAX as u32);
-        let size = stride.and_then(|stride| (stride as usize).checked_mul(height as usize));
-        let valid_x = x
-            .checked_add(width)
-            .is_some_and(|right| right <= full_width);
-        let valid_y = y
-            .checked_add(height)
-            .is_some_and(|bottom| bottom <= full_height);
-        if width == 0
-            || height == 0
-            || !valid_x
-            || !valid_y
-            || full_width > c_int::MAX as u32
-            || full_height > c_int::MAX as u32
-            || !size.is_some_and(|size| size == output.len() && size <= MAX_BITMAP_BYTES)
-        {
-            return Err(PdfError::Invalid(
-                "Invalid PDF bitmap dimensions or buffer size.",
-            ));
-        }
+        let stride = region.stride(output.len())?;
         if cancel() {
             return Err(PdfError::Cancelled);
         }
         let page_index = self.page_index(page)?;
-        let page = self.load_page(page)?;
+        let page = self.load_raster_page(page_index)?;
         output.fill(255);
         // FPDFBitmap_BGRA with REVERSE_BYTE_ORDER writes RGBA into the caller's buffer.
         let bitmap = unsafe {
@@ -1035,7 +1090,7 @@ impl Document<'_> {
                 height as c_int,
                 BITMAP_BGRA,
                 output.as_mut_ptr().cast(),
-                stride.unwrap() as c_int,
+                stride,
             )
         };
         let bitmap = Handle::new(
@@ -1052,27 +1107,33 @@ impl Document<'_> {
             check: check_pause::<T>,
             context: (&raw mut state).cast(),
         };
-        let result = unsafe {
-            let flags = ANNOT | REVERSE_BYTE_ORDER | LIMITED_IMAGE_CACHE;
-            let mut result = (self.api.render_start)(
-                bitmap.raw,
-                page.raw,
-                -(x as c_int),
-                -(y as c_int),
-                full_width as c_int,
-                full_height as c_int,
-                c_int::from(rotation % 4),
-                flags,
-                &mut pause,
-            );
-            let _render = Handle {
-                raw: page.raw,
-                close: self.api.close_render,
-            };
-            while result == RENDER_PAUSED && !state.cancelled && !(state.predicate)() {
-                result = (self.api.render_continue)(page.raw, &mut pause);
+        let flags = ANNOT | REVERSE_BYTE_ORDER | LIMITED_IMAGE_CACHE;
+        let result = if let Some(rasterizer) = rasterizer {
+            // Both bindings address the exact PDFium image that owns these handles.
+            unsafe { rasterizer.render(bitmap.raw, page.raw, region, rotation, flags) };
+            RENDER_DONE
+        } else {
+            unsafe {
+                let mut result = (self.api.render_start)(
+                    bitmap.raw,
+                    page.raw,
+                    -(x as c_int),
+                    -(y as c_int),
+                    full_width as c_int,
+                    full_height as c_int,
+                    c_int::from(rotation % 4),
+                    flags,
+                    &mut pause,
+                );
+                let _render = Handle {
+                    raw: page.raw,
+                    close: self.api.close_render,
+                };
+                while result == RENDER_PAUSED && !state.cancelled && !(state.predicate)() {
+                    result = (self.api.render_continue)(page.raw, &mut pause);
+                }
+                result
             }
-            result
         };
         if state.cancelled || (state.predicate)() {
             return Err(PdfError::Cancelled);
@@ -1434,7 +1495,6 @@ impl Document<'_> {
         Ok(())
     }
 
-    #[cfg(windows)]
     pub fn has_form_fields(&self) -> bool {
         self.native.borrow().forms.is_some()
     }
@@ -1662,6 +1722,7 @@ impl Document<'_> {
 
     pub fn add_annotation(&self, page: u32, annotation: &Annotation) -> Result<i32, PdfError> {
         self.check_annotation_permissions()?;
+        self.release_raster_page();
         let page = self.load_page(page)?;
         self.add_annotation_on(&page, annotation)
     }
@@ -1692,6 +1753,7 @@ impl Document<'_> {
         annotation: &Annotation,
     ) -> Result<i32, PdfError> {
         self.check_annotation_permissions()?;
+        self.release_raster_page();
         let page = self.load_page(page)?;
         let old = self.annotation_handle(&page, index)?;
         self.check_owned_annotation(&old)?;
@@ -1705,6 +1767,7 @@ impl Document<'_> {
 
     pub fn remove_annotation(&self, page: u32, index: i32) -> Result<(), PdfError> {
         self.check_annotation_permissions()?;
+        self.release_raster_page();
         let page = self.load_page(page)?;
         let annotation = self.annotation_handle(&page, index)?;
         self.check_owned_annotation(&annotation)?;
@@ -2041,6 +2104,10 @@ mod tests {
     }
 
     fn fixture() -> String {
+        fixture_with_forms(true)
+    }
+
+    fn fixture_with_forms(forms: bool) -> String {
         let contents =
             "1 0 0 rg 25 35 20 10 re f\n0 g BT /F1 16 Tf 55 100 Td (tiny reader tiny) Tj ET\n";
         let objects = [
@@ -2062,6 +2129,13 @@ mod tests {
         let mut text = "%PDF-1.7\n".to_owned();
         let mut offsets = Vec::new();
         for (number, object) in objects.into_iter().enumerate() {
+            let object = if forms {
+                object
+            } else {
+                object
+                    .replace(" /AcroForm << /Fields [10 0 R] >>", "")
+                    .replace(" /Annots [10 0 R]", "")
+            };
             offsets.push(text.len());
             let _ = writeln!(text, "{} 0 obj\n{object}\nendobj", number + 1);
         }
@@ -2076,6 +2150,70 @@ mod tests {
             "trailer\n<< /Size {count} /Root 1 0 R /Info 9 0 R >>\nstartxref\n{xref}\n%%EOF"
         );
         text
+    }
+
+    #[test]
+    #[cfg_attr(
+        not(windows),
+        ignore = "requires bundled PDFium or PDFIUM_LIBRARY_PATH"
+    )]
+    fn all_renderers_draw_the_same_cropped_and_rotated_tile() {
+        let _exclusive = PDFIUM_TEST
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("graphics.pdf");
+        fs::write(&path, fixture_with_forms(false)).unwrap();
+        let engine = Pdfium::load().unwrap();
+        let document = engine.open(&path, None).unwrap();
+        for renderer in [
+            Renderer::Pdfium,
+            Renderer::Hayro,
+            Renderer::PdfiumRender,
+            Renderer::Pdf2,
+            Renderer::PdfiumRs,
+        ] {
+            let mut rasterizer = Rasterizer::default();
+            for (page, rotation) in [(0, 0), (0, 1), (1, 0), (1, 1)] {
+                let mut size = document.page_size(page).unwrap();
+                if rotation == 1 {
+                    size = (size.1, size.0);
+                }
+                let coordinates = document.page_coordinates(page, rotation).unwrap();
+                let red = coordinates.from_pdf(Point { x: 35., y: 40. });
+                let request = RasterRequest {
+                    page,
+                    region: RenderRegion {
+                        x: (red.x * size.0) as u32 - 3,
+                        y: (red.y * size.1) as u32 - 3,
+                        width: 6,
+                        height: 6,
+                        full_width: size.0 as u32,
+                        full_height: size.1 as u32,
+                    },
+                    rotation,
+                    coordinates: true,
+                    edited: false,
+                };
+                let mut pixels = [0; 144];
+                let actual = rasterizer
+                    .render(&document, renderer, request, &mut pixels, || false)
+                    .unwrap_or_else(|error| {
+                        panic!("{renderer:?}, page {page}, rotation {rotation}: {error}")
+                    });
+                assert_eq!(actual, Some(coordinates));
+                assert!(
+                    pixels
+                        .chunks_exact(4)
+                        .all(|pixel| pixel == [255, 0, 0, 255]),
+                    "{renderer:?}, page {page}, rotation {rotation}: {pixels:?}"
+                );
+                assert!(matches!(
+                    rasterizer.render(&document, renderer, request, &mut pixels, || true),
+                    Err(PdfError::Cancelled)
+                ));
+            }
+        }
     }
 
     struct Scratch(PathBuf);
@@ -2369,7 +2507,7 @@ mod tests {
         let path = scratch.0.join("protected-graphics.pdf");
         fs::write(
             &path,
-            include_bytes!("../tests/fixtures/protected-graphics.pdf"),
+            include_bytes!("../../../tests/fixtures/protected-graphics.pdf"),
         )
         .unwrap();
         let engine = Pdfium::load().unwrap();
