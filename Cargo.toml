@@ -8,7 +8,7 @@ static-print = ["dep:tinypdf-printing"]
 
 [package]
 name = "tinypdf"
-version = "1.0.0-beta.2"
+version = "1.0.0-beta.3"
 edition = "2024"
 publish = false
 
