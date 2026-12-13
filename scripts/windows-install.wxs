@@ -42,6 +42,7 @@
           </Component>
           <Component Id="PrintingModule" Guid="389069BD-C4BF-4475-831F-3EF12B74FF77" Win64="yes">
             <File Source="$(var.Payload)\tinypdf_printing.dll" />
+            <File Source="$(var.Payload)\tinypdf_editor.dll" />
             <RegistryValue Root="HKCU" Key="Software\ExpressAI-SWE\TinyPDF MSI" Name="PrintingModule"
                            Type="integer" Value="1" KeyPath="yes" />
           </Component>

@@ -3,7 +3,7 @@ use super::{
     title, with_ui,
 };
 use crate::{
-    storage::{Mode, Zoom},
+    reading::{Mode, Zoom},
     worker::Command,
 };
 use slint::{ComponentHandle, TimerMode};
@@ -12,24 +12,37 @@ use std::time::Duration;
 impl App {
     pub(super) fn search(&mut self, ui: &MainWindow, query: &str) {
         let Some(index) = self.active else { return };
-        let tab = &mut self.tabs[index];
-        if query == tab.search.query {
+        if query == self.tabs[index].search.query {
             return;
         }
+        self.submit_search(ui, index, query);
+    }
+
+    pub(super) fn refresh_edited_search(&mut self, ui: &MainWindow, index: usize) {
+        let query = self.tabs[index].search.query.clone();
+        if !query.is_empty() {
+            self.submit_search(ui, index, &query);
+        }
+    }
+
+    fn submit_search(&mut self, ui: &MainWindow, index: usize, query: &str) {
+        let tab = &mut self.tabs[index];
         tab.search.token += 1;
         tab.search.query = query.chars().take(512).collect();
         tab.search.matches.clear();
         tab.search.selected = None;
         tab.search.done = query.is_empty();
         tab.search.failed = false;
-        ui.set_search_text(tab.search.query.as_str().into());
         self.worker.send(Command::Search(
             tab.id,
             tab.search.token,
             tab.search.query.clone(),
         ));
-        self.search_status(ui);
-        self.refresh(ui, false);
+        if self.active == Some(index) {
+            ui.set_search_text(tab.search.query.as_str().into());
+            self.search_status(ui);
+            self.refresh(ui, false);
+        }
     }
 
     pub(super) fn search_status(&self, ui: &MainWindow) {
@@ -109,6 +122,7 @@ impl App {
     }
 
     pub(super) fn toggle_fullscreen(&mut self, ui: &MainWindow) {
+        self.close_editor(ui);
         self.fullscreen = !self.fullscreen;
         ui.set_fullscreen(self.fullscreen);
         ui.window().set_fullscreen(self.fullscreen);
@@ -193,7 +207,7 @@ impl App {
         self.show_pending_message(ui);
     }
 
-    fn send_edit(&mut self, id: TabId, command: Command) {
+    pub(super) fn send_edit(&mut self, id: TabId, command: Command) {
         if let Some(tab) = self.tabs.iter_mut().find(|tab| tab.id == id) {
             tab.pending += 1;
             self.worker.send(command);
@@ -208,6 +222,14 @@ impl App {
         }
         let id = tab.id;
         let rotation = tab.reading.rotation;
+        if self.editor_open {
+            if phase == "down" {
+                self.stop_wheel_motion();
+            } else if phase == "up" {
+                self.editor_pointer(ui, id, page, rotation, point);
+            }
+            return;
+        }
         match phase {
             "down" => {
                 self.stop_wheel_motion();
@@ -293,6 +315,7 @@ impl App {
             {
                 if self.settings.renderer != renderer {
                     self.settings.renderer = renderer;
+                    self.previews.clear();
                     self.cache.clear();
                     self.thumbnails.clear();
                     self.failed.clear();
@@ -306,6 +329,7 @@ impl App {
             }
             "settings-session"
             | "settings-fit"
+            | "settings-scroll"
             | "settings-memory"
             | "settings-continuous"
             | "settings-single"
@@ -321,6 +345,14 @@ impl App {
                         } else {
                             Zoom::FitWidth
                         }
+                    }
+                    "settings-scroll" => {
+                        self.stop_wheel_motion();
+                        self.settings.smooth_scroll = match self.settings.smooth_scroll {
+                            Some(true) => Some(false),
+                            Some(false) => None,
+                            None => Some(true),
+                        };
                     }
                     "settings-memory" => {
                         self.settings.memory_saver = !self.settings.memory_saver;
@@ -396,6 +428,13 @@ impl App {
                 self.activate(ui, index);
             }
             _ if !self.tabs[index].opened() => {}
+            "toggle-editor" => self.toggle_editor(ui),
+            "compress-copy" => self.compress_copy(ui),
+            "editor-rotate-page" => self.rotate_editor_page(ui, true),
+            "editor-rotate-left" => self.rotate_editor_page(ui, false),
+            "editor-extract-page" => self.extract_editor_page(ui),
+            "editor-insert-mode" => self.toggle_editor_insert(ui),
+            "editor-delete-text" => self.delete_editor_text(ui),
             "previous-page" => self.step(ui, -1),
             "next-page" => self.step(ui, 1),
             "first-page" => self.go_to(ui, 0),
@@ -410,6 +449,9 @@ impl App {
             "fit-width" => self.zoom(ui, Zoom::FitWidth),
             "fit-page" => self.zoom(ui, Zoom::FitPage),
             "rotate" => {
+                if self.editor_open {
+                    self.clear_editor_target(ui);
+                }
                 self.tabs[index].reading.rotation = (self.tabs[index].reading.rotation + 1) % 4;
                 self.rebuild_rail(ui);
                 self.relayout(ui);
@@ -443,17 +485,12 @@ impl App {
             }
             "bookmark" => {
                 let bookmarks = &mut self.tabs[index].reading.bookmarks;
-                match bookmarks.binary_search(&page) {
-                    Ok(index) => {
-                        bookmarks.remove(index);
-                        ui.set_status_text("Bookmark removed.".into());
-                    }
-                    Err(index) if bookmarks.len() < 1024 => {
-                        bookmarks.insert(index, page);
-                        ui.set_status_text("Page bookmarked.".into());
-                    }
-                    Err(_) => ui.set_status_text("Bookmark limit reached.".into()),
-                }
+                let message = match crate::bookmarks::toggle(bookmarks, page) {
+                    crate::bookmarks::Change::Added => "Page bookmarked.",
+                    crate::bookmarks::Change::Removed => "Bookmark removed.",
+                    crate::bookmarks::Change::Full => "Bookmark limit reached.",
+                };
+                ui.set_status_text(message.into());
                 if self.sidebar_mode == SidebarMode::Bookmarks {
                     self.rebuild_rail(ui);
                 }
@@ -479,8 +516,24 @@ impl App {
                     None,
                 ));
             }
+            "copy" if self.editor_open => self.copy_editor_selection(ui),
             "copy" => self.worker.send(Command::Copy(id)),
+            "copy-file-path" => {
+                let tab = &self.tabs[index];
+                let message = if tab.downloaded.is_some() {
+                    "Save a local copy to copy its file path.".into()
+                } else if let Some(path) = crate::clipboard::path_text(&tab.path) {
+                    match crate::clipboard::copy_text(&mut self.clipboard, path) {
+                        Ok(()) => "File path copied.".into(),
+                        Err(error) => format!("Could not copy file path: {error}").into(),
+                    }
+                } else {
+                    "This file path cannot be represented as text.".into()
+                };
+                ui.set_status_text(message);
+            }
             "metadata" => self.worker.send(Command::Metadata(id)),
+            "undo" | "redo" if self.editor_open => self.editor_history(ui, command == "redo"),
             "undo" | "redo" => self.send_edit(id, Command::Undo(id, command == "redo")),
             "save" | "save-as" => self.save_document(ui, index, command == "save-as"),
             #[cfg(windows)]
@@ -560,6 +613,7 @@ impl App {
         }
         self.tabs[index].saving = true;
         self.tabs[index].save_error = None;
+        self.sync_editor_controls(ui);
         self.worker.send(Command::Save(id, path));
         ui.set_status_text("Saving document…".into());
     }

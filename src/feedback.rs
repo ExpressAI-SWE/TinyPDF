@@ -82,11 +82,21 @@ impl App {
                     }
                 }
             }
-            Event::Tile(key, pixels) => {
+            Event::Tile(key, pixels, cost, lease) => {
+                if self.trace.is_some() {
+                    eprintln!(
+                        "delivery page={} wait_us={}",
+                        key.page,
+                        lease.ready.elapsed().as_micros()
+                    );
+                }
                 if self
                     .active
                     .is_none_or(|index| self.tabs[index].id != key.tab)
                     || key.renderer != self.settings.renderer
+                    || self
+                        .active
+                        .is_some_and(|i| self.tabs[i].reading.rotation != key.rotation)
                 {
                     return;
                 }
@@ -95,7 +105,25 @@ impl App {
                     return;
                 }
                 self.failed.remove(&key);
-                if key.thumbnail {
+                if !key.thumbnail {
+                    self.raster_cost = if self.raster_cost.is_zero() {
+                        cost
+                    } else {
+                        (self.raster_cost * 3 + cost) / 4
+                    };
+                }
+                if key.preview {
+                    if self.coverage.contains(&key) || self.requested.contains(&key) {
+                        self.previews.insert(key, pixels, &self.coverage);
+                        if let Some(i) = self.coverage.iter().position(|k| *k == key)
+                            && let Some(mut slot) = self.pages.row_data(i)
+                            && let Some(image) = self.previews.get(key)
+                        {
+                            slot.coverage = image;
+                            self.pages.set_row_data(i, slot);
+                        }
+                    }
+                } else if key.thumbnail {
                     if self.requested.contains(&key)
                         && self.rail_range.contains(&key.page)
                         && self.sidebar_mode == SidebarMode::Thumbnails
@@ -112,9 +140,51 @@ impl App {
                     && let Some(mut tile) = self.tiles.row_data(index)
                 {
                     self.cache.insert(key, pixels, &self.plan);
+                    let covered = self
+                        .coverage
+                        .iter()
+                        .position(|k| k.page == key.page)
+                        .and_then(|i| self.pages.row_data(i))
+                        .is_some_and(|slot| {
+                            slot.coverage != Image::default()
+                                && !slot.failed
+                                && slot.width <= self.viewport.0
+                                && slot.height <= self.viewport.1
+                        });
+                    if covered {
+                        if self
+                            .plan
+                            .iter()
+                            .any(|r| r.page == key.page && !self.cache.contains(*r))
+                        {
+                            return;
+                        }
+                        for (i, &r) in self.plan.iter().enumerate() {
+                            if i != index
+                                && r.page == key.page
+                                && let Some(mut row) = self.tiles.row_data(i)
+                                && let Some(image) = self.cache.get(r)
+                            {
+                                row.bitmap = image;
+                                self.tiles.set_row_data(i, row);
+                            }
+                        }
+                    }
                     if let Some(bitmap) = self.cache.get(key) {
                         tile.bitmap = bitmap;
                         self.tiles.set_row_data(index, tile);
+                        if let Some(i) = self.coverage.iter().position(|k| k.page == key.page)
+                            && let Some(mut slot) = self.pages.row_data(i)
+                            && slot.coverage != Image::default()
+                            && self
+                                .plan
+                                .iter()
+                                .filter(|r| r.page == key.page)
+                                .all(|r| self.cache.contains(*r))
+                        {
+                            slot.coverage = Image::default();
+                            self.pages.set_row_data(i, slot);
+                        }
                         if let Some(started) = self.show_timing.take() {
                             eprintln!(
                                 "first_tile_ms={:.1}",
@@ -143,7 +213,7 @@ impl App {
                 }
             }
             Event::TileFailed(key, error) => {
-                let visible = self.plan.contains(&key);
+                let visible = self.plan.contains(&key) || self.coverage.contains(&key);
                 if !self.requested.contains(&key) || !(visible || key.thumbnail) {
                     return;
                 }
@@ -160,7 +230,13 @@ impl App {
                             });
                         },
                     );
-                } else if *attempts == 2 && visible {
+                } else if *attempts == 2 && visible && !key.preview {
+                    if let Some(i) = self.coverage.iter().position(|k| k.page == key.page)
+                        && let Some(mut slot) = self.pages.row_data(i)
+                    {
+                        slot.failed = true;
+                        self.pages.set_row_data(i, slot);
+                    }
                     ui.set_status_text(
                         format!("Could not render page {}: {error}", key.page + 1).into(),
                     );
@@ -240,7 +316,7 @@ impl App {
                             "Page text",
                             "No selectable text was found. Use OCR for scanned pages.".into(),
                         ),
-                        Err(error) => ("Could not extract page text", error),
+                        Err(error) => ("Could not extract page text", error.to_string()),
                     };
                     self.report_message(ui, heading, &text);
                 }
@@ -267,6 +343,52 @@ impl App {
                         }
                         self.refresh_overlay(page);
                     }
+                }
+            }
+            Event::EditorSelection(id, request, selection) => {
+                self.accept_editor_selection(ui, id, request, selection);
+            }
+            Event::EditorStatus(id, result) => self.editor_status(ui, id, result),
+            Event::Compressed(id, path, result) => {
+                if self.active.is_some_and(|index| self.tabs[index].id == id) {
+                    let message = match result {
+                        Ok((before, after)) => format!(
+                            "Saved {}. Reduced by {:.1}% ({} to {} bytes).",
+                            title(&path),
+                            100. * (before - after) as f64 / before as f64,
+                            before,
+                            after
+                        ),
+                        Err(error) => format!("Compression: {error}"),
+                    };
+                    ui.set_status_text(message.into());
+                }
+            }
+            Event::EditorExtracted(id, path) => {
+                if self.active.is_some_and(|index| self.tabs[index].id == id) {
+                    ui.set_status_text(format!("Page exported to {}.", title(&path)).into());
+                }
+            }
+            Event::EditorGeometry(id, page) => {
+                if let Some(index) = self.tabs.iter().position(|tab| tab.id == id) {
+                    let tab = &mut self.tabs[index];
+                    tab.coordinates.retain(|(other, _, _)| *other != page);
+                    if tab
+                        .selection
+                        .as_ref()
+                        .is_some_and(|(selected, _)| *selected == page)
+                    {
+                        tab.selection = None;
+                    }
+                    if self.active == Some(index) {
+                        self.clear_editor_target(ui);
+                        self.refresh_overlay(page);
+                    }
+                }
+            }
+            Event::TextChanged(id) => {
+                if let Some(index) = self.tabs.iter().position(|tab| tab.id == id) {
+                    self.refresh_edited_search(ui, index);
                 }
             }
             Event::Coordinates(id, page, rotation, coordinates) => {
@@ -304,6 +426,7 @@ impl App {
                 if let Some(tab) = self.tabs.iter_mut().find(|tab| tab.id == id) {
                     tab.pending = tab.pending.saturating_sub(1);
                 }
+                self.sync_editor_controls(ui);
             }
             Event::Saved(id, path) => {
                 if let Some(tab) = self.tabs.iter_mut().find(|tab| tab.id == id) {
@@ -327,9 +450,10 @@ impl App {
                 tab.saving = false;
                 let message = format!("Could not save {}. {error}", title(&tab.path));
                 tab.save_error = Some(message.clone());
+                self.sync_editor_controls(ui);
                 if self.active == Some(index) {
                     ui.set_status_text(message.into());
-                    self.report_message(ui, "Could not save PDF", &error);
+                    self.report_message(ui, "Could not save PDF", &error.to_string());
                 }
             }
             Event::AnnotationText(id, text) => {
@@ -338,15 +462,7 @@ impl App {
                 }
             }
             Event::Clipboard(text) => {
-                let result = if let Some(clipboard) = self.clipboard.as_mut() {
-                    clipboard.set_text(text)
-                } else {
-                    arboard::Clipboard::new().and_then(|mut clipboard| {
-                        clipboard.set_text(text)?;
-                        self.clipboard = Some(clipboard);
-                        Ok(())
-                    })
-                };
+                let result = crate::clipboard::copy_text(&mut self.clipboard, text);
                 ui.set_status_text(match result {
                     Ok(()) => "Text copied.".into(),
                     Err(error) => format!("Could not copy text: {error}").into(),
@@ -367,6 +483,13 @@ fn valid_size((width, height): (f32, f32)) -> (f32, f32) {
 pub(super) fn overlay(tab: &super::Tab, placement: Placement, drag: Option<&super::Drag>) -> Image {
     let page = placement.page;
     let selection = tab.selection.as_ref().filter(|(other, _)| *other == page);
+    let editor_selection = tab
+        .editor_selection
+        .as_ref()
+        .filter(|selection| selection.page == page);
+    let editor_anchor = tab
+        .editor_anchor
+        .filter(|anchor| anchor.page == page && anchor.rotation == tab.reading.rotation);
     let matches = if tab.search.open {
         let start = tab.search.matches.partition_point(|item| item.page < page);
         let end = tab.search.matches.partition_point(|item| item.page <= page);
@@ -375,7 +498,12 @@ pub(super) fn overlay(tab: &super::Tab, placement: Placement, drag: Option<&supe
         &[]
     };
     let drag = drag.filter(|drag| drag.id == tab.id && drag.page == page);
-    if selection.is_none() && matches.is_empty() && drag.is_none() {
+    if selection.is_none()
+        && editor_selection.is_none()
+        && editor_anchor.is_none()
+        && matches.is_empty()
+        && drag.is_none()
+    {
         return Image::default();
     }
     let coords = tab
@@ -392,6 +520,26 @@ pub(super) fn overlay(tab: &super::Tab, placement: Placement, drag: Option<&supe
         height: height as i32,
         pixels: pixels.make_mut_slice(),
     };
+    if let Some(anchor) = editor_anchor {
+        let steps = Point {
+            x: 5. / width as f32,
+            y: 5. / height as f32,
+        };
+        let Point { x, y } = anchor.point;
+        let color = [53, 129, 245, 255];
+        canvas.line(
+            Point { x: x - steps.x, y },
+            Point { x: x + steps.x, y },
+            1,
+            color,
+        );
+        canvas.line(
+            Point { x, y: y - steps.y },
+            Point { x, y: y + steps.y },
+            1,
+            color,
+        );
+    }
     if let Some(coords) = coords {
         let mut mark = |rect: Rect, color| {
             let corners = [
@@ -427,6 +575,34 @@ pub(super) fn overlay(tab: &super::Tab, placement: Placement, drag: Option<&supe
         if let Some((_, selection)) = selection {
             for &rect in selection {
                 mark(rect, [53, 129, 245, 96]);
+            }
+        }
+        if let Some(selection) = editor_selection {
+            let rect = selection.bounds;
+            let first = coords.from_pdf(Point {
+                x: rect.left,
+                y: rect.top,
+            });
+            let last = coords.from_pdf(Point {
+                x: rect.right,
+                y: rect.bottom,
+            });
+            canvas.rectangle(first, last, [53, 129, 245, 48]);
+            let top_right = Point {
+                x: last.x,
+                y: first.y,
+            };
+            let bottom_left = Point {
+                x: first.x,
+                y: last.y,
+            };
+            for (start, end) in [
+                (first, top_right),
+                (top_right, last),
+                (last, bottom_left),
+                (bottom_left, first),
+            ] {
+                canvas.line(start, end, 1, [53, 129, 245, 255]);
             }
         }
     }

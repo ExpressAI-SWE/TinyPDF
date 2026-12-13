@@ -1,5 +1,129 @@
 # Windows x64 benchmark
 
+## Paced continuous scrolling before the 1.0.0 version bump
+
+The Windows desktop had system animations off. In dark mode the previous
+reader (579CF6C6) showed one median movement per wheel notch. The updated
+reader (3E32BE84) showed eight at fit width, 150% and 200%. Each run used
+30 notches at 160–240 ms intervals with pauses and reversals on six pages of
+colored vector rules and text. Sampling a 32 × 360 screen strip gave median
+movement intervals of 16.7–16.9 ms. The longest interval was 37.6 ms.
+Animations used more reader CPU, e.g. 1.34 vs 0.53 seconds at 200% zoom.
+At 200% the end working set dropped from 51.66 to 50.58 MiB. The 50% RAM
+reduction target remains unmet.
+
+An extended 110-notch run at 200% produced 1,350 screen samples, no observed
+achromatic transition and no uncovered published model samples. This cannot
+exclude missed flicker outside the sample strip or between captures. A
+separate directed wheel test on the 119 MB scan at 150% reached page three
+with zero uncovered published samples and a 90.15 MiB peak working set.
+Use `--theme dark --reading-scroll --long-scroll --zoom-percent 200` with
+the Windows stress script. The color check requires a colored test page.
+
+## Progressive reader benchmark protocol
+
+Build with `cargo build --release --locked -p tinypdf`. Keep a copy of the
+executable and its PDFium DLL together before changing the source. The desktop
+comparison uses three fresh profiles per document, a two-second warmup and
+one second of stationary sampling. Use the same Windows account, display
+settings and documents for both builds. File cache state is uncontrolled.
+
+```powershell
+./scripts/bench-windows.ps1 -Executable target/release/tinypdf.exe -Pdf target/benchmark-501-pages.pdf -Runs 3 -WarmupSeconds 2 -IdleSeconds 1
+python scripts/stress-windows.py target/release/tinypdf.exe target/render-slides-v1.pdf --turns 7
+$env:TINYPDF_RENDER_TRACE = '1'
+python scripts/stress-windows.py target/release/tinypdf.exe target/benchmark-501-pages.pdf --cycles 4 --burst 25 2>target/render-stress-trace.log
+python scripts/render-trace.py target/render-stress-trace.log
+Remove-Item Env:TINYPDF_RENDER_TRACE
+```
+
+The slide command needs eight pages with distinct central content, a foreground
+desktop and the existing Windows stress dependencies. It uses single-page mode
+in a window up to 1024 × 720 and hashes a 600 × 250 screen region. Each sample
+is timed from the arrow key to the first captured match with the settled region.
+Sampling includes screen capture overhead. The return to page one must match.
+Do not compare a traced process with an untraced one for throughput.
+
+`first_tile_ms` measures the first published detail tile. The optional trace
+reports document opening, plan-to-job delay, raster time, elapsed time in
+cancelled raster jobs, worker-to-UI delivery and model coverage. Model times start near
+the end of app construction. Missing logical pixel seconds integrate uncovered
+area between model samples. Those samples include startup, resize and data
+events, and are not presented frames. Trace cache totals exclude transient
+buffers, native allocations and window surfaces. Windows process peaks include
+opening. `SampledPeakWorkingSetBytes` is limited to the stationary interval.
+
+### December 13, 2026 measurements
+
+Windows x64, working tree based on `8882369` with pre-existing edits. The
+restored baseline includes worker integration for page rotation and extraction.
+Both builds used PDFium 159.0.8152.0 and the same locked release profile.
+SHA-256 fingerprints identify the tested local artifacts.
+
+| Artifact | SHA-256 |
+| --- | --- |
+| Baseline in target/render-baseline-v1 | B998C6B2A6B9421E49F2F55A3760938367B72CD9ACB7079C39AA127AAAA67986 |
+| Candidate in target/release | 579CF6C61606F9AEC608C059EC14054DE4F9AA2BB4EE4B8261DF860131366783 |
+| pdfium.dll | BA884CC5C6F2C3CD7C2ECCA9DCE36C2E341F78EB586ABD691A2BBC017AA9871E |
+| Local synthetic image slides | A0DB67783EC8EC5163DE34C5D44F36D2A2CE1C7352328EB553E8E34557058D4E |
+
+Stationary medians across three fresh processes each. Memory figures are MiB.
+GPU counters returned no matching samples. The 50% RAM goal was missed on all
+three documents. Peak reductions on the large PDFs were below 1%. The text
+reader's private footprint is already close to twice the empty process commit.
+The measurements do not isolate PDFium native allocations from Slint surfaces.
+
+| File | Build | First detail ms | Working set | Private resident | Private commit | Process peak working set |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| Text, 501 pages | Baseline | 99.4 | 38.33 | 13.13 | 14.39 | 38.33 |
+| Text, 501 pages | Candidate | 91.7 | 35.26 | 13.05 | 14.33 | 36.40 |
+| Scan, 119 MB | Baseline | 171.4 | 58.64 | 36.66 | 37.68 | 67.36 |
+| Scan, 119 MB | Candidate | 143.6 | 50.32 | 28.30 | 29.26 | 67.32 |
+| USGS, 112 MB | Baseline | 229.3 | 49.11 | 26.41 | 27.52 | 51.04 |
+| USGS, 112 MB | Candidate | 254.3 | 37.40 | 14.65 | 15.62 | 50.71 |
+
+USGS first detail regressed by 25 ms in this sample. The baseline range was
+170–246.5 ms and candidate range 223.7–306.5 ms. Run order and desktop load
+were uncontrolled. A separate three-document launch passed 72 wheel events
+and a pixel-identical return on the active text tab. It did not force all
+inactive tabs to rasterize.
+
+Seven consecutive page turns on eight 1920 × 1080 image slides with a
+noise background, changing colored panels and slide numbers. Both builds
+restored the reference region on Home.
+
+| Metric | Baseline | Candidate |
+| --- | ---: | ---: |
+| Median settled central region (ms) | 84.9 | 50.8 |
+| Slowest observed turn (ms) | 95.7 | 83.0 |
+| Reader CPU (seconds) | 0.281 | 0.313 |
+| End working set (MiB) | 54.88 | 42.09 |
+| Peak working set (MiB) | 57.46 | 52.09 |
+| End private commit (MiB) | 32.30 | 19.47 |
+| Peak private commit (MiB) | 34.89 | 29.52 |
+
+One paired run is directional evidence. The screen test includes key injection
+and capture overhead and cannot establish a frame rate. Prediction trades
+background work for lower observed latency. Five turns and Home also passed on
+a six-page vector grid fixture with transparency, changing aspect ratios and
+a 7200 × 4800 point page.
+
+The traced 501-page text stress run used 20 cycles of 25 wheel events in each
+direction. It reached page 384, reversed 39 times and restored the reference
+in 123.8 ms after page one was observed. The 1,000 events took 12.84 s and
+6.84 reader CPU seconds. End and peak working sets were 45.36 and 47.42 MiB.
+For 2,557 jobs the p50/p95/p99 times in ms were 1.15/3.32/4.60 queue,
+0.26/0.55/0.90 raster and 0.22/1.82/2.94 UI delivery. There was transient
+uncovered area during the run. This is not evidence of zero missed frames.
+
+After a resize to a requested 3840 × 2160 window, the slide trace showed
+coverage throughout resize and three subsequent turns, each transitioning
+from zero to eight final regions together. Before the initial render there was
+no coverage. Peak accounted caches were 28.23 MiB against a 105.18 MiB process
+peak. These peaks need not coincide. Native allocations and software surfaces
+are not attributed individually. This desktop test does not validate a real
+smartboard, the school PDF, GPU utilization or physical presentation latency.
+
 ## Scroll repaint and scan tile prefetch
 
 On December 2, 2026, the previous portable build and the updated release build each ran the Windows desktop checks in both comparison orders. At 100% zoom on the 119,288,725-byte scan, each run scrolled across the first page's raster tile boundary three times in fresh processes. The check measured the time from the final wheel event until the newly exposed screen region matched its settled pixels.

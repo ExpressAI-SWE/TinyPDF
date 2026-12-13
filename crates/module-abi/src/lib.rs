@@ -69,3 +69,50 @@ pub mod print {
         ) -> i32,
     }
 }
+
+/// Editor ABI v1. Paths, PDFium handles and Rust allocations stay with their
+/// owners. Every entry point is synchronous. A session is confined to its
+/// creating thread and must be closed before unloading the library.
+pub mod editor {
+    use super::c_void;
+
+    pub const DLL: &str = "tinypdf_editor.dll";
+    pub const VERSION: u32 = 1;
+    pub const SELECTION: u32 = 1;
+    pub const HISTORY: u32 = 2;
+    pub const OK: i32 = 0;
+    pub const INVALID: i32 = -1;
+    pub const PANICKED: i32 = -2;
+    pub const NO_SELECTION: u32 = u32::MAX;
+    pub const SELECT: u32 = 1;
+    pub const UNDO: u32 = 2;
+    pub const REDO: u32 = 3;
+
+    pub const UNKNOWN: u32 = 0;
+    pub const TEXT: u32 = 1;
+    pub const PATH: u32 = 2;
+    pub const IMAGE: u32 = 3;
+    pub const SHADING: u32 = 4;
+    pub const FORM: u32 = 5;
+
+    /// Objects are in paint order. Bounds are left, bottom, right, top in PDF
+    /// user space. For has_bounds = 0 the bounds are ignored.
+    #[repr(C)]
+    #[derive(Clone, Copy, Debug)]
+    pub struct Object {
+        pub index: u32,
+        pub kind: u32,
+        pub has_bounds: u32,
+        pub bounds: [f32; 4],
+    }
+
+    pub type Capabilities = unsafe extern "C" fn() -> u32;
+    // Open copies the objects and writes a new opaque handle on success.
+    // No array pointer is needed when count is zero.
+    pub type Open = unsafe extern "C" fn(u32, *const Object, u32, *mut *mut c_void) -> i32;
+    // SELECT takes an object index or NO_SELECTION. UNDO and REDO ignore index.
+    // The current selected index (or NO_SELECTION) is returned on success.
+    pub type Command = unsafe extern "C" fn(*mut c_void, u32, u32, *mut u32) -> i32;
+    pub type HitTest = unsafe extern "C" fn(*const c_void, f32, f32, *mut u32) -> i32;
+    pub type Close = unsafe extern "C" fn(*mut c_void) -> i32;
+}

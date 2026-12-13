@@ -1,4 +1,4 @@
-use crate::storage::{Mode, Reading, Zoom};
+use crate::reading::{Mode, Reading, Zoom};
 
 const GAP: f32 = 16.;
 

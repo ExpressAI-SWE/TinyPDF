@@ -11,6 +11,8 @@ export struct PageSlot {
     width: float,
     height: float,
     overlay: image,
+    coverage: image,
+    failed: bool,
 }
 
 export struct PageTile {
@@ -62,6 +64,7 @@ export component MainWindow inherits Window {
     in property <bool> default-fit-width;
     in property <string> default-reading-mode;
     in property <bool> memory-saver;
+    in property <string> scroll-mode;
     in property <bool> ocr-available;
     in property <bool> fullscreen;
     in property <bool> controls-visible;
@@ -85,6 +88,17 @@ export component MainWindow inherits Window {
     in property <bool> sidebar-open;
     in property <string> sidebar-mode: "thumbnails";
     in property <string> annotation-tool: "select";
+    in property <bool> view-pending;
+    in property <bool> waiting-first;
+    in property <bool> editor-open;
+    in property <bool> editor-busy;
+    in property <bool> editor-insert;
+    in property <bool> editor-has-anchor;
+    in property <bool> editor-has-selection;
+    in property <string> editor-original;
+    in-out property <string> editor-draft;
+    callback replace-text(string);
+    callback insert-text(string);
     in property <string> reading-mode: "continuous";
     in property <string> pen-color-value: "#e65761";
     in property <float> pen-width-value: 3;
@@ -97,6 +111,7 @@ export component MainWindow inherits Window {
     out property <float> viewport-height: document-view.height / 1px;
     callback command(string);
     callback go-to-page(int);
+    callback submit-page-number(string);
     callback select-tab(int);
     callback close-tab(int);
     callback open-recent(int);
@@ -121,11 +136,16 @@ export component MainWindow inherits Window {
     property <bool> modal-open: root.print-open || root.password-requested || root.input-request != "";
     property <bool> text-prompt: root.input-request != "message" && root.input-request != "metadata" && root.input-request != "confirm";
     property <bool> drawing: root.annotation-tool != "" && root.annotation-tool != "select";
+    property <bool> can-replace: root.editor-has-selection && !root.editor-busy && !root.modal-open
+        && root.editor-draft != "" && root.editor-draft != root.editor-original;
+    property <bool> can-insert: root.editor-has-anchor && !root.editor-busy && !root.modal-open
+        && root.editor-draft != "";
+    property <length> editor-height: root.editor-insert ? 80px : 54px;
     property <length> tab-strip-height: 54px;
     property <length> toolbar-height: 52px;
     property <length> toolbar-bottom: root.tab-strip-height + root.toolbar-height;
     property <length> header-height: root.fullscreen ? 0px : !root.document-open ? root.tab-strip-height
-        : root.toolbar-bottom + (root.annotating ? 86px : 0px);
+        : root.toolbar-bottom + (root.editor-open ? root.editor-height : root.annotating ? 86px : 0px);
     property <length> footer-height: root.fullscreen ? 0px : 25px;
     property <length> rail-width: root.showing-sidebar ? 232px : 0px;
     property <length> thumbnail-row-height: 151px;
@@ -171,6 +191,7 @@ export component MainWindow inherits Window {
     }
 
     function toggle-annotations() {
+        if (root.editor-open) { root.command("toggle-editor"); }
         root.annotating = !root.annotating;
         if (!root.annotating && root.drawing) {
             root.command("tool-select");
@@ -280,6 +301,10 @@ export component MainWindow inherits Window {
         }
     }
     changed annotation-tool => { if (root.drawing) { root.annotating = true; } }
+    changed editor-open => {
+        if (root.editor-open) { root.annotating = false; }
+        keyboard.focus();
+    }
     changed search-open => {
         if (root.search-open) { search-field.focus(); search-field.select-all(); }
         else { keyboard.focus(); }
@@ -310,6 +335,10 @@ export component MainWindow inherits Window {
             }
             if (event.text == Key.Escape && root.search-open) {
                 root.command("toggle-search");
+                return accept;
+            }
+            if (event.text == Key.Escape && root.editor-open) {
+                root.command("toggle-editor");
                 return accept;
             }
             if (event.modifiers.control) {
@@ -520,6 +549,13 @@ export component MainWindow inherits Window {
                         width: slot.width * 1px;
                         height: slot.height * 1px;
                         background: #ffffff;
+                        if slot.coverage.width > 0: Image {
+                            width: parent.width;
+                            height: parent.height;
+                            source: slot.coverage;
+                            image-fit: fill;
+                            accessible-role: none;
+                        }
                         Rectangle {
                             x: -1px;
                             y: -1px;
@@ -535,7 +571,6 @@ export component MainWindow inherits Window {
                         y: (tile.y - root.document-scroll-y) * 1px;
                         width: tile.width * 1px;
                         height: tile.height * 1px;
-                        background: tile.bitmap.width > 0 ? transparent : ReaderColors.page-pending;
                         if tile.bitmap.width > 0: Image {
                             width: parent.width;
                             height: parent.height;
@@ -553,6 +588,12 @@ export component MainWindow inherits Window {
                         accessible-role: image;
                         accessible-label: "Page " + (slot.page + 1) + " of " + root.page-count;
 
+                        if slot.failed: Text {
+                            text: "Page rendering failed";
+                            color: #a32020;
+                            horizontal-alignment: center;
+                            vertical-alignment: center;
+                        }
                         if slot.overlay.width > 0: Image {
                             width: parent.width;
                             height: parent.height;
@@ -562,8 +603,8 @@ export component MainWindow inherits Window {
                         }
 
                         page-touch := TouchArea {
-                            enabled: !root.modal-open;
-                            mouse-cursor: root.drawing ? crosshair : text;
+                            enabled: !root.modal-open && !root.view-pending;
+                            mouse-cursor: root.editor-open ? MouseCursor.pointer : root.drawing ? crosshair : text;
                             property <bool> editing;
                             property <bool> panning;
                             property <int> press-finger;
@@ -580,7 +621,7 @@ export component MainWindow inherits Window {
                                     root.reveal();
                                     if (event.button == PointerEventButton.left) {
                                         self.press-finger = event.touch-finger-id;
-                                        if (self.press-finger != 0 && (root.pinch-ending || (!root.annotating && !root.drawing))) {
+                                        if (self.press-finger != 0 && (root.pinch-ending || (!root.editor-open && !root.annotating && !root.drawing))) {
                                             self.panning = true;
                                             root.pan-start(self.mouse-x + self.absolute-position.x, self.mouse-y + self.absolute-position.y);
                                         } else {
@@ -772,7 +813,7 @@ export component MainWindow inherits Window {
                 }
             }
 
-            if root.document-loading || root.open-error != "": Rectangle {
+            if root.waiting-first || root.document-loading || root.open-error != "": Rectangle {
                 width: min(440px, parent.width - 40px);
                 height: load-panel.preferred-height + 36px;
                 background: ReaderColors.surface;
@@ -785,18 +826,18 @@ export component MainWindow inherits Window {
                     width: parent.width - 36px;
                     spacing: 12px;
                     Text {
-                        text: root.document-loading ? "Opening PDF…" : "Could not open PDF";
+                        text: root.waiting-first ? "Rendering page…" : root.document-loading ? "Opening PDF…" : "Could not open PDF";
                         color: ReaderColors.ink;
                         font-size: 20px;
                         font-weight: 650;
                         accessible-live-region: polite;
                     }
-                    if !root.document-loading: Text {
+                    if !root.document-loading && !root.waiting-first: Text {
                         text: root.open-error;
                         color: ReaderColors.muted;
                         wrap: word-wrap;
                     }
-                    if !root.document-loading: HorizontalLayout {
+                    if !root.document-loading && !root.waiting-first: HorizontalLayout {
                         alignment: start;
                         spacing: 8px;
                         ToolButton {
@@ -1076,6 +1117,11 @@ export component MainWindow inherits Window {
                                     text-align: left;
                                     activated => { root.command("toggle-theme"); }
                                 }
+                                MenuAction {
+                                    label: "Smooth wheel scrolling (" + root.scroll-mode + ")";
+                                    selected: root.scroll-mode == "on";
+                                    activated => { root.command("settings-scroll"); }
+                                }
                                 Text { text: "Startup and memory"; color: ReaderColors.muted; font-size: 12px; }
                                 MenuAction {
                                     label: root.restore-session ? "Restore tabs (on)" : "Restore tabs (off)";
@@ -1226,7 +1272,7 @@ export component MainWindow inherits Window {
                                     if (!self.has-focus) { self.text = root.document-ready ? "" + root.page-number : ""; }
                                 }
                                 accepted(value) => {
-                                    if (value.is-float()) { root.go-to-page(value.to-float()); }
+                                    root.submit-page-number(value);
                                     self.text = "" + root.page-number;
                                     keyboard.focus();
                                 }
@@ -1363,6 +1409,14 @@ export component MainWindow inherits Window {
                         }
                     }
                     ToolButton {
+                        label: "Edit";
+                        name: "Toggle PDF text editing";
+                        quiet: true;
+                        usable: root.document-ready && !root.modal-open;
+                        selected: root.editor-open;
+                        activated => { root.command("toggle-editor"); }
+                    }
+                    ToolButton {
                         label: "Annotate";
                         name: "Toggle annotation tools";
                         quiet: true;
@@ -1384,7 +1438,7 @@ export component MainWindow inherits Window {
                             y: parent.height + 5px;
                             width: 272px;
                             height: min(root.height - 112px,
-                                26px + 34px * (7 + (root.ocr-available ? 4 : 0)));
+                                26px + 34px * (8 + (root.ocr-available ? 4 : 0)));
                             close-policy: close-on-click-outside;
                             Rectangle {
                                 background: ReaderColors.surface;
@@ -1400,6 +1454,7 @@ export component MainWindow inherits Window {
                                         for item in [
                                             { label: "Save", id: "save", shortcut: "Ctrl+S" },
                                             { label: "Save As", id: "save-as", shortcut: "Ctrl+Shift+S" },
+                                            { label: "Compress PDF copy", id: "compress-copy", shortcut: "" },
                                         ]: MenuAction {
                                             label: item.label;
                                             shortcut: item.shortcut;
@@ -1414,6 +1469,7 @@ export component MainWindow inherits Window {
                                             { label: "Fullscreen", id: "toggle-fullscreen", shortcut: "F11" },
                                             { label: "Bookmark this page", id: "bookmark", shortcut: "" },
                                             { label: "Document information", id: "metadata", shortcut: "" },
+                                            { label: "Copy file path", id: "copy-file-path", shortcut: "" },
                                         ]: MenuAction {
                                             label: item.label;
                                             shortcut: item.shortcut;
@@ -1452,6 +1508,117 @@ export component MainWindow inherits Window {
                 command(action) => { root.command(action); }
                 color-picked(value) => { root.pen-color(value); }
                 width-picked(value) => { root.pen-width(value); }
+            }
+
+            if root.editor-open && !root.fullscreen: Rectangle {
+                y: root.toolbar-bottom;
+                height: root.editor-height;
+                background: ReaderColors.surface;
+                Rectangle { y: parent.height - 1px; height: 1px; background: ReaderColors.border; }
+                HorizontalLayout {
+                    padding: 10px;
+                    spacing: 6px;
+                    ToolButton {
+                        label: "Add text";
+                        name: "Toggle text insertion";
+                        selected: root.editor-insert;
+                        usable: !root.editor-busy && !root.modal-open;
+                        activated => { root.command("editor-insert-mode"); }
+                    }
+                    if !root.editor-insert: Entry {
+                        name: "Replacement text";
+                        placeholder-text: "Click text on the page to edit it";
+                        text <=> root.editor-draft;
+                        read-only: !root.editor-has-selection || root.editor-busy;
+                        enabled: !root.modal-open;
+                        min-width: 150px;
+                        horizontal-stretch: 1;
+                        accepted => {
+                            if (root.can-replace) { keyboard.focus(); root.replace-text(root.editor-draft); }
+                        }
+                        key-pressed(event) => {
+                            if (event.text == Key.Escape) { root.command("toggle-editor"); return accept; }
+                            if (event.modifiers.control && (event.text == "s" || event.text == "S")) {
+                                root.command(event.modifiers.shift ? "save-as" : "save");
+                                return accept;
+                            }
+                            return reject;
+                        }
+                    }
+                    if root.editor-insert: TextEdit {
+                        accessible-label: "New text";
+                        placeholder-text: "Click the page to set the text position";
+                        text <=> root.editor-draft;
+                        read-only: root.editor-busy;
+                        enabled: !root.modal-open;
+                        min-width: 150px;
+                        horizontal-stretch: 1;
+                    }
+                    if root.editor-insert: ToolButton {
+                        label: "Insert";
+                        name: "Insert text";
+                        primary: true;
+                        usable: root.can-insert;
+                        activated => { keyboard.focus(); root.insert-text(root.editor-draft); }
+                    }
+                    if !root.editor-insert: ToolButton {
+                        label: "Replace";
+                        name: "Replace text";
+                        primary: true;
+                        usable: root.can-replace;
+                        activated => { keyboard.focus(); root.replace-text(root.editor-draft); }
+                    }
+                    if !root.editor-insert: ToolButton {
+                        label: "Delete";
+                        name: "Delete selected text";
+                        usable: root.editor-has-selection && !root.editor-busy && !root.modal-open;
+                        activated => { keyboard.focus(); root.command("editor-delete-text"); }
+                    }
+                    ToolbarDivider {}
+                    ToolButton { label: "Undo"; name: "Undo edit"; usable: !root.editor-busy && !root.modal-open; activated => { root.command("undo"); } }
+                    ToolButton { label: "Redo"; name: "Redo edit"; usable: !root.editor-busy && !root.modal-open; activated => { root.command("redo"); } }
+                    ToolbarDivider {}
+                    ToolButton { label: "Save"; name: "Save PDF"; usable: !root.editor-busy && !root.modal-open; activated => { root.command("save"); } }
+                    ToolButton { label: "Save As"; name: "Save PDF as"; usable: !root.editor-busy && !root.modal-open; activated => { root.command("save-as"); } }
+                    ToolButton {
+                        label: "Page";
+                        name: "Page editing actions";
+                        usable: !root.editor-busy && !root.modal-open;
+                        activated => { page-edit-menu.show(); }
+                        page-edit-menu := PopupWindow {
+                            x: parent.width - self.width;
+                            y: parent.height + 5px;
+                            width: 238px;
+                            height: 120px;
+                            close-policy: close-on-click-outside;
+                            Rectangle {
+                                background: ReaderColors.surface;
+                                border-radius: 8px;
+                                border-width: 1px;
+                                border-color: ReaderColors.border;
+                                VerticalLayout {
+                                    padding: 6px;
+                                    spacing: 2px;
+                                    ToolButton {
+                                        label: "Rotate page clockwise";
+                                        text-align: left;
+                                        activated => { page-edit-menu.close(); root.command("editor-rotate-page"); }
+                                    }
+                                    ToolButton {
+                                        label: "Rotate page counterclockwise";
+                                        text-align: left;
+                                        activated => { page-edit-menu.close(); root.command("editor-rotate-left"); }
+                                    }
+                                    ToolButton {
+                                        label: "Extract page";
+                                        text-align: left;
+                                        activated => { page-edit-menu.close(); root.command("editor-extract-page"); }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
             }
         }
 

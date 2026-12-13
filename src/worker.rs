@@ -1,12 +1,15 @@
+mod annotations;
+pub(crate) mod budget;
+mod editing;
+
+use editing::{Edit, TextTarget};
+
 #[cfg(windows)]
 use tinypdf_read_tools::{recognize, speak};
 
-use crate::{
-    app,
-    pdf::{
-        Annotation, AnnotationKind, Document, OutlineEntry, PageCoordinates, PdfError, Pdfium,
-        Point, RasterRequest, Rasterizer, Rect, RenderRegion, Renderer, Selection,
-    },
+use crate::pdf::{
+    Document, OutlineEntry, PageCoordinates, PdfError, Pdfium, Point, RasterRequest, Rasterizer,
+    Rect, RenderRegion, Renderer,
 };
 use slint::{Rgba8Pixel, SharedPixelBuffer};
 use std::{
@@ -21,7 +24,7 @@ use std::{
 
 pub type TabId = u64;
 pub const TILE: u32 = 1024;
-const MAX_UNDO: usize = 48;
+pub const MAX_TILES: usize = 96;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
 pub struct Raster {
@@ -34,16 +37,37 @@ pub struct Raster {
     pub full_height: u32,
     pub x: u32,
     pub y: u32,
+    pub preview: bool,
     pub thumbnail: bool,
 }
 
 impl Raster {
+    pub fn bytes(self) -> usize {
+        let region = self.region();
+        region.width as usize * region.height as usize * 4
+    }
+
+    // A thin landscape page can fit in one tile's byte allowance.
+    pub fn fits_one_buffer(width: u32, height: u32) -> bool {
+        u64::from(width) * u64::from(height) <= u64::from(TILE).pow(2)
+    }
+
     pub fn region(self) -> RenderRegion {
+        let whole =
+            self.x == 0 && self.y == 0 && Self::fits_one_buffer(self.full_width, self.full_height);
         RenderRegion {
             x: self.x,
             y: self.y,
-            width: (self.full_width - self.x).min(TILE),
-            height: (self.full_height - self.y).min(TILE),
+            width: if whole {
+                self.full_width
+            } else {
+                (self.full_width - self.x).min(TILE)
+            },
+            height: if whole {
+                self.full_height
+            } else {
+                (self.full_height - self.y).min(TILE)
+            },
             full_width: self.full_width,
             full_height: self.full_height,
         }
@@ -70,6 +94,14 @@ pub enum Command {
     StopSpeech,
     Recognize(TabId, usize, u8, Option<(Point, Point)>),
     Undo(TabId, bool),
+    EditorSelect(TabId, usize, u8, Point, u64),
+    EditorReplace(TabId, u64, String),
+    EditorDelete(TabId, u64),
+    EditorInsert(TabId, usize, u8, Point, String),
+    CompressCopy(TabId, PathBuf),
+    EditorRotatePage(TabId, usize, bool),
+    EditorExtractPage(TabId, usize, PathBuf),
+    EditorUndo(TabId, bool),
     Save(TabId, PathBuf),
     #[cfg(windows)]
     PreparePrint(TabId, u64),
@@ -95,38 +127,51 @@ pub struct Match {
     pub parts: Vec<Rect>,
 }
 
+pub struct EditorSelection {
+    pub page: usize,
+    pub bounds: Rect,
+    pub text: String,
+}
+
 pub enum Event {
     Opened(TabId, usize, (f32, f32)),
     OpenFailed(TabId, PdfError),
     Status(String),
     Dimensions(TabId, usize, Vec<(f32, f32)>),
-    Tile(Raster, SharedPixelBuffer<Rgba8Pixel>),
-    TileFailed(Raster, String),
-    RasterFallback(Raster, String),
+    Tile(
+        Raster,
+        SharedPixelBuffer<Rgba8Pixel>,
+        std::time::Duration,
+        budget::Lease,
+    ),
+    TileFailed(Raster, PdfError),
+    RasterFallback(Raster, PdfError),
     Outline(TabId, Vec<OutlineEntry>),
     Metadata(TabId, Vec<(String, String)>),
     Matches(TabId, u64, Vec<Match>, bool),
-    SearchFailed(TabId, u64, String),
+    SearchFailed(TabId, u64, PdfError),
     Selected(TabId, usize, Vec<Rect>),
     Recognized(TabId, Result<String, String>),
-    PageText(TabId, Result<String, String>),
+    PageText(TabId, Result<String, PdfError>),
     Coordinates(TabId, usize, u8, PageCoordinates),
     Edited(TabId, usize, bool),
+    EditorSelection(TabId, u64, Option<EditorSelection>),
+    EditorGeometry(TabId, usize),
+    Compressed(TabId, PathBuf, Result<(u64, u64), PdfError>),
+    EditorExtracted(TabId, PathBuf),
+    EditorStatus(TabId, Result<(), PdfError>),
+    TextChanged(TabId),
     Saved(TabId, PathBuf),
-    SaveFailed(TabId, String),
+    SaveFailed(TabId, PdfError),
     Clipboard(String),
     AnnotationText(TabId, String),
     ActionDone(TabId),
     #[cfg(windows)]
     Printers(u64, Result<Vec<String>, String>),
     #[cfg(windows)]
-    PrintPreview(u64, u32, Result<SharedPixelBuffer<Rgba8Pixel>, String>),
+    PrintPreview(u64, u32, Result<SharedPixelBuffer<Rgba8Pixel>, PdfError>),
     #[cfg(windows)]
     PrintFinished(u64, Result<(), String>),
-}
-
-fn deliver(event: Event) {
-    let _ = slint::invoke_from_event_loop(move || app::deliver(event));
 }
 
 #[derive(Default)]
@@ -138,6 +183,7 @@ struct Requests {
 struct RenderPlan {
     tab: TabId,
     generation: u64,
+    queued: std::time::Instant,
     jobs: Vec<Raster>,
     visible: usize,
 }
@@ -149,6 +195,10 @@ impl RenderPlan {
         } else {
             &self.jobs[..self.visible]
         };
+        // A new gap takes precedence over sharpening a page already covered.
+        if self.visible > 0 && candidates.first().is_some_and(|r| r.preview) && !key.preview {
+            return false;
+        }
         candidates.contains(&key)
     }
 
@@ -167,6 +217,13 @@ mod render_plan_tests {
     use super::*;
 
     #[test]
+    fn landscape_pages_fit_without_exceeding_a_tile_allocation() {
+        assert!(Raster::fits_one_buffer(1280, 720));
+        assert!(!Raster::fits_one_buffer(1920, 1080));
+        assert!(!Raster::fits_one_buffer(524288, 524288));
+    }
+
+    #[test]
     fn viewport_changes_promote_visible_tiles_and_cancel_obsolete_work() {
         let first = Raster {
             tab: 1,
@@ -178,6 +235,7 @@ mod render_plan_tests {
             full_height: 10,
             x: 0,
             y: 0,
+            preview: false,
             thumbnail: false,
         };
         let second = Raster { page: 1, ..first };
@@ -194,9 +252,19 @@ mod render_plan_tests {
             let mut plan = RenderPlan {
                 tab: 1,
                 generation,
+                queued: std::time::Instant::now(),
                 jobs: vec![visible, prefetch, thumbnail],
                 visible: 1,
             };
+            let preview = Raster {
+                preview: true,
+                ..visible
+            };
+            plan.jobs.insert(0, preview);
+            plan.visible += 1;
+            assert!(!plan.permits_in_progress(visible));
+            assert!(plan.permits_in_progress(preview));
+            assert!(plan.complete(preview));
             assert!(plan.permits_in_progress(visible));
             assert!(!plan.permits_in_progress(prefetch));
             assert!(!plan.permits_in_progress(thumbnail));
@@ -221,7 +289,7 @@ pub struct Worker {
 }
 
 impl Worker {
-    pub fn start() -> std::io::Result<Self> {
+    pub fn start(deliver: impl Fn(Event) + Send + 'static) -> std::io::Result<Self> {
         let queue = Arc::new(Mutex::new(Requests::default()));
         let epoch = Arc::new(AtomicU64::new(0));
         let (wake, receiver) = sync_channel(1);
@@ -236,7 +304,11 @@ impl Worker {
                 let mut inactive_to_trim = None;
                 #[cfg(windows)]
                 let mut speech = None;
+                let mut visible_left = 0usize;
                 let mut generation = 0;
+                let budget = Arc::new(budget::Budget::default());
+                let trace = std::env::var_os("TINYPDF_RENDER_TRACE").is_some();
+                let mut queued = std::time::Instant::now();
                 let mut rasters = VecDeque::new();
                 let mut coordinates = VecDeque::new();
                 let mut renderer_key = None;
@@ -256,9 +328,16 @@ impl Worker {
                             }
                             active = plan.tab;
                             generation = plan.generation;
+                            queued = plan.queued;
+                            visible_left = plan.visible;
                             rasters = plan.jobs.into();
                         }
-                        request.commands.pop_front()
+                        if visible_left > 0 && matches!(request.commands.front(),
+                            Some(Command::Metadata(_) | Command::Outline(_))) {
+                            None
+                        } else {
+                            request.commands.pop_front()
+                        }
                     };
                     if let Some(command) = command {
                         if matches!(command, Command::Stop) {
@@ -289,10 +368,14 @@ impl Worker {
                             }
                             _ => {}
                         }
-                        process(command, &engine, &mut documents);
+                        if matches!(command, Command::EditorRotatePage(..) | Command::EditorUndo(..) | Command::Undo(..)) {
+                            coordinates.clear();
+                        }
+                        process(command, &engine, &mut documents, &deliver);
                         continue;
                     }
                     if let Some(key) = rasters.pop_front() {
+                        visible_left = visible_left.saturating_sub(1);
                         if worker_epoch.load(Ordering::Relaxed) != generation {
                             continue;
                         }
@@ -300,6 +383,8 @@ impl Worker {
                             let needs_coordinates =
                                 !key.thumbnail && !coordinates.contains(&(key.page, key.rotation));
                             let region = key.region();
+                            let Some(mut lease) = budget.reserve(key) else { continue };
+                            if worker_epoch.load(Ordering::Relaxed) != generation { continue; }
                             let mut pixels =
                                 SharedPixelBuffer::<Rgba8Pixel>::new(region.width, region.height);
                             if renderer_key != Some((key.tab, key.renderer)) {
@@ -326,6 +411,7 @@ impl Worker {
                                 coordinates: needs_coordinates,
                                 edited: key.revision != 0,
                             };
+                            let started = std::time::Instant::now();
                             let result = rasterizer.render(
                                 &tab.document,
                                 key.renderer,
@@ -350,6 +436,10 @@ impl Worker {
                                 }
                                 result => result,
                             };
+                            let cost = started.elapsed();
+                            if trace {
+                                eprintln!("raster page={} preview={} bytes={} queue_us={} raster_us={} cancelled={}", key.page, key.preview, key.bytes(), started.duration_since(queued).as_micros(), cost.as_micros(), matches!(result, Err(PdfError::Cancelled)));
+                            }
                             match result {
                                 Ok(position) => {
                                     let wanted = worker_queue
@@ -359,10 +449,11 @@ impl Worker {
                                         .as_mut()
                                         .is_none_or(|plan| plan.complete(key));
                                     if wanted {
-                                        deliver(Event::Tile(key, pixels));
+                                        lease.ready = std::time::Instant::now();
+                                        deliver(Event::Tile(key, pixels, cost, lease));
                                         if !reported_fallback && let Some(error) = fallback {
                                             reported_fallback = true;
-                                            deliver(Event::RasterFallback(key, error.to_string()));
+                                            deliver(Event::RasterFallback(key, error));
                                         }
                                         if let Some(position) = position {
                                             if coordinates.len() == 32 {
@@ -379,7 +470,7 @@ impl Worker {
                                     }
                                 }
                                 Err(PdfError::Cancelled) => {}
-                                Err(error) => deliver(Event::TileFailed(key, error.to_string())),
+                                Err(error) => deliver(Event::TileFailed(key, error)),
                             }
                         }
                         continue;
@@ -430,11 +521,7 @@ impl Worker {
                                         }
                                     }
                                     Err(error) => {
-                                        deliver(Event::SearchFailed(
-                                            active,
-                                            search.token,
-                                            error.to_string(),
-                                        ));
+                                        deliver(Event::SearchFailed(active, search.token, error));
                                         search.page = count;
                                     }
                                 }
@@ -477,6 +564,11 @@ impl Worker {
                             continue;
                         }
                     }
+                    // Release decoded image resources once the burst is complete.
+                    // Keep the parsed page across all adjacent regions in the burst.
+                    if let Some(tab) = documents.get(&active) {
+                        tab.document.release_raster_page();
+                    }
                     if receiver.recv().is_err() {
                         return;
                     }
@@ -499,7 +591,19 @@ impl Worker {
         let _ = self.wake.try_send(());
     }
 
-    pub fn render(&self, tab: TabId, jobs: Vec<Raster>, visible: usize) {
+    pub fn render(&self, tab: TabId, mut jobs: Vec<Raster>, visible: usize) {
+        // Keep first occurrence in priority order. Never let speculative jobs displace visible work.
+        let mut seen = std::collections::HashSet::new();
+        let mut unique_visible = 0;
+        let mut index = 0;
+        jobs.retain(|key| {
+            let fresh = seen.insert(*key);
+            unique_visible += usize::from(fresh && index < visible);
+            index += 1;
+            fresh
+        });
+        jobs.truncate(2 * MAX_TILES + 24);
+        let visible = unique_visible.min(jobs.len());
         let mut requests = self
             .queue
             .lock()
@@ -508,6 +612,7 @@ impl Worker {
         requests.plan = Some(RenderPlan {
             tab,
             generation: epoch,
+            queued: std::time::Instant::now(),
             jobs,
             visible,
         });
@@ -523,24 +628,19 @@ struct Search {
     pending: Vec<Match>,
 }
 
-struct Edit {
-    page: usize,
-    before: Option<Annotation>,
-    after: Option<Annotation>,
-    previous: u64,
-    revision: u64,
-}
-
 struct OpenDocument<'a> {
+    // Drop history with detached native objects before closing the document.
+    undo: VecDeque<Edit>,
+    redo: Vec<Edit>,
     document: Document<'a>,
+    deliver: &'a dyn Fn(Event),
     _downloaded: Option<Arc<crate::links::DownloadedPdf>>,
     first_size: (f32, f32),
     next_size: usize,
     sizes: Vec<(f32, f32)>,
     search: Option<Search>,
     selection: String,
-    undo: VecDeque<Edit>,
-    redo: Vec<Edit>,
+    text_target: Option<TextTarget>,
     sequence: u64,
     revision: u64,
     saved: u64,
@@ -550,6 +650,7 @@ fn process<'a>(
     command: Command,
     engine: &'a std::cell::OnceCell<Pdfium>,
     tabs: &mut HashMap<TabId, OpenDocument<'a>>,
+    deliver: &'a dyn Fn(Event),
 ) {
     let id = match &command {
         Command::Open(id, ..)
@@ -562,6 +663,14 @@ fn process<'a>(
         | Command::PageText(id, ..)
         | Command::Recognize(id, ..)
         | Command::Undo(id, ..)
+        | Command::EditorSelect(id, ..)
+        | Command::EditorReplace(id, ..)
+        | Command::EditorDelete(id, ..)
+        | Command::EditorInsert(id, ..)
+        | Command::CompressCopy(id, ..)
+        | Command::EditorRotatePage(id, ..)
+        | Command::EditorExtractPage(id, ..)
+        | Command::EditorUndo(id, ..)
         | Command::Save(id, ..) => *id,
         #[cfg(windows)]
         Command::PreparePrint(id, ..) | Command::PrintPreview(id, ..) | Command::Print(id, ..) => {
@@ -583,6 +692,7 @@ fn process<'a>(
                 }
             }
         }
+        let opened = std::time::Instant::now();
         let result = engine
             .get()
             .expect("PDFium was just initialized")
@@ -595,6 +705,7 @@ fn process<'a>(
                     id,
                     OpenDocument {
                         document,
+                        deliver,
                         _downloaded: downloaded,
                         first_size,
                         next_size: 1,
@@ -603,11 +714,15 @@ fn process<'a>(
                         selection: String::new(),
                         undo: VecDeque::new(),
                         redo: Vec::new(),
+                        text_target: None,
                         sequence: 0,
                         revision: 0,
                         saved: 0,
                     },
                 );
+                if std::env::var_os("TINYPDF_RENDER_TRACE").is_some() {
+                    eprintln!("open_us={} pages={count}", opened.elapsed().as_micros());
+                }
                 deliver(Event::Opened(id, count, first_size));
             }
             Err(error) => deliver(Event::OpenFailed(id, error)),
@@ -619,7 +734,18 @@ fn process<'a>(
         return;
     }
     let Some(tab) = tabs.get_mut(&id) else { return };
-    let action = matches!(command, Command::Gesture(..) | Command::Undo(..));
+    let action = matches!(
+        command,
+        Command::Gesture(..)
+            | Command::Undo(..)
+            | Command::EditorReplace(..)
+            | Command::EditorDelete(..)
+            | Command::EditorInsert(..)
+            | Command::CompressCopy(..)
+            | Command::EditorRotatePage(..)
+            | Command::EditorExtractPage(..)
+            | Command::EditorUndo(..)
+    );
     let result = match command {
         Command::Outline(_) => {
             deliver(Event::Outline(id, tab.document.outline()));
@@ -652,12 +778,7 @@ fn process<'a>(
             Ok(())
         }
         Command::PageText(_, page) => {
-            deliver(Event::PageText(
-                id,
-                tab.document
-                    .page_text(page as u32)
-                    .map_err(|error| error.to_string()),
-            ));
+            deliver(Event::PageText(id, tab.document.page_text(page as u32)));
             Ok(())
         }
         Command::Copy(_) => {
@@ -667,13 +788,59 @@ fn process<'a>(
             Ok(())
         }
         Command::Undo(_, redo) => tab.replay(id, redo),
+        Command::EditorSelect(_, page, rotation, point, request) => {
+            if let Err(error) = tab.select_text(id, page, rotation, point, request) {
+                deliver(Event::EditorSelection(id, request, None));
+                deliver(Event::EditorStatus(id, Err(error)));
+            }
+            Ok(())
+        }
+        Command::EditorReplace(_, request, text) => {
+            let result = tab.replace_text(id, request, &text);
+            deliver(Event::EditorStatus(id, result));
+            Ok(())
+        }
+        Command::EditorDelete(_, request) => {
+            let result = tab.delete_text(id, request);
+            deliver(Event::EditorStatus(id, result));
+            Ok(())
+        }
+        Command::EditorInsert(_, page, rotation, point, text) => {
+            let result = tab.insert_text(id, page, rotation, point, &text);
+            deliver(Event::EditorStatus(id, result));
+            Ok(())
+        }
+        Command::CompressCopy(_, path) => {
+            let result = tab.document.compress_copy(&path);
+            deliver(Event::Compressed(id, path, result));
+            Ok(())
+        }
+        Command::EditorRotatePage(_, page, clockwise) => {
+            let result = tab.rotate_page(id, page, clockwise);
+            deliver(Event::EditorStatus(id, result));
+            Ok(())
+        }
+        Command::EditorExtractPage(_, page, path) => {
+            let result = tab.document.extract_pages(&[page as u32], &path);
+            let exported = result.is_ok();
+            deliver(Event::EditorStatus(id, result));
+            if exported {
+                deliver(Event::EditorExtracted(id, path));
+            }
+            Ok(())
+        }
+        Command::EditorUndo(_, redo) => {
+            let result = tab.replay(id, redo);
+            deliver(Event::EditorStatus(id, result));
+            Ok(())
+        }
         Command::Save(_, path) => {
             match tab.document.save_as(&path) {
                 Ok(()) => {
                     tab.saved = tab.revision;
                     deliver(Event::Saved(id, path));
                 }
-                Err(error) => deliver(Event::SaveFailed(id, error.to_string())),
+                Err(error) => deliver(Event::SaveFailed(id, error)),
             }
             Ok(())
         }
@@ -718,13 +885,11 @@ fn print_preview(
     document: &Document<'_>,
     page: u32,
     rotation: u8,
-) -> Result<SharedPixelBuffer<Rgba8Pixel>, String> {
+) -> Result<SharedPixelBuffer<Rgba8Pixel>, PdfError> {
     if !document.can_print() {
-        return Err("This PDF does not allow printing.".into());
+        return Err(PdfError::Invalid("This PDF does not allow printing."));
     }
-    let (mut width, mut height) = document
-        .page_size(page)
-        .map_err(|error| error.to_string())?;
+    let (mut width, mut height) = document.page_size(page)?;
     if rotation % 2 != 0 {
         std::mem::swap(&mut width, &mut height);
     }
@@ -732,270 +897,15 @@ fn print_preview(
     let width = (width * scale).round().clamp(1., 900.) as u32;
     let height = (height * scale).round().clamp(1., 900.) as u32;
     let mut pixels = SharedPixelBuffer::<Rgba8Pixel>::new(width, height);
-    document
-        .render_rgba(
-            page,
-            width,
-            height,
-            rotation,
-            pixels.make_mut_bytes(),
-            || false,
-        )
-        .map_err(|error| error.to_string())?;
+    document.render_rgba(
+        page,
+        width,
+        height,
+        rotation,
+        pixels.make_mut_bytes(),
+        || false,
+    )?;
     Ok(pixels)
-}
-
-impl OpenDocument<'_> {
-    fn gesture(
-        &mut self,
-        id: TabId,
-        page: usize,
-        rotation: u8,
-        gesture: Gesture,
-    ) -> Result<(), PdfError> {
-        let coordinates = self.document.page_coordinates(page as u32, rotation)?;
-        deliver(Event::Coordinates(id, page, rotation, coordinates));
-        let mut points: Vec<_> = gesture
-            .points
-            .into_iter()
-            .map(|point| coordinates.to_pdf(point))
-            .collect();
-        let Some(&first) = points.first() else {
-            return Ok(());
-        };
-        let last = *points.last().unwrap_or(&first);
-        let kind = match gesture.tool.as_str() {
-            "select" | "highlight" | "underline" | "strikeout" => {
-                if gesture.tool == "select"
-                    && (last.x - first.x).hypot(last.y - first.y) < 2.
-                    && let Some(note) = self
-                        .document
-                        .annotations(page as u32)?
-                        .into_iter()
-                        .rev()
-                        .find(|item| {
-                            matches!(
-                                item.annotation.kind,
-                                AnnotationKind::Note | AnnotationKind::Comment
-                            ) && (item.bounds.left..=item.bounds.right).contains(&first.x)
-                                && (item.bounds.bottom..=item.bounds.top).contains(&first.y)
-                        })
-                {
-                    deliver(Event::AnnotationText(id, note.annotation.text));
-                    return Ok(());
-                }
-                let selection = if first == last {
-                    Selection::default()
-                } else {
-                    self.document.select(page as u32, first, last)?
-                };
-                if gesture.tool == "select" || selection.rects.is_empty() {
-                    self.selection = selection.text;
-                    deliver(Event::Selected(id, page, selection.rects));
-                    return Ok(());
-                }
-                let kind = match gesture.tool.as_str() {
-                    "highlight" => AnnotationKind::Highlight,
-                    "underline" => AnnotationKind::Underline,
-                    _ => AnnotationKind::Strikeout,
-                };
-                self.record(
-                    id,
-                    page,
-                    None,
-                    Some(Annotation {
-                        kind,
-                        rects: selection.rects,
-                        points: Vec::new(),
-                        color: gesture.color,
-                        thickness: gesture.thickness,
-                        text: String::new(),
-                    }),
-                )?;
-                self.selection.clear();
-                deliver(Event::Selected(id, page, Vec::new()));
-                return Ok(());
-            }
-            "move" | "delete" | "eraser" => {
-                let candidates = self.document.annotations(page as u32)?;
-                let target = candidates.into_iter().rev().find(|item| {
-                    let tolerance = gesture.thickness.max(5.);
-                    let rect = item.bounds;
-                    (rect.left - tolerance..=rect.right + tolerance).contains(&first.x)
-                        && (rect.bottom - tolerance..=rect.top + tolerance).contains(&first.y)
-                });
-                let Some(target) = target else {
-                    return Err(PdfError::Invalid(
-                        "No editable TinyPDF annotation at this position.",
-                    ));
-                };
-                let before = target.annotation;
-                let after = (gesture.tool == "move").then(|| {
-                    let mut moved = before.clone();
-                    let dx = last.x - first.x;
-                    let dy = last.y - first.y;
-                    for point in &mut moved.points {
-                        point.x += dx;
-                        point.y += dy;
-                    }
-                    for rect in &mut moved.rects {
-                        rect.left += dx;
-                        rect.right += dx;
-                        rect.top += dy;
-                        rect.bottom += dy;
-                    }
-                    moved
-                });
-                if after.as_ref() != Some(&before) {
-                    self.record(id, page, Some(before), after)?;
-                }
-                return Ok(());
-            }
-            "ink" => AnnotationKind::Ink,
-            "note" => AnnotationKind::Note,
-            "text" => AnnotationKind::Comment,
-            "line" => AnnotationKind::Line,
-            "arrow" => AnnotationKind::Arrow,
-            "rectangle" => AnnotationKind::Rectangle,
-            "ellipse" => AnnotationKind::Circle,
-            _ => return Ok(()),
-        };
-        let mut rects = Vec::new();
-        match kind {
-            AnnotationKind::Rectangle | AnnotationKind::Circle => {
-                if (last.x - first.x).abs() < 1. || (last.y - first.y).abs() < 1. {
-                    return Ok(());
-                }
-                rects.push(Rect {
-                    left: first.x.min(last.x),
-                    right: first.x.max(last.x),
-                    bottom: first.y.min(last.y),
-                    top: first.y.max(last.y),
-                });
-                points.clear();
-            }
-            AnnotationKind::Note | AnnotationKind::Comment => {
-                let (width, height) = if kind == AnnotationKind::Comment {
-                    (160., 54.)
-                } else {
-                    (18., 18.)
-                };
-                rects.push(Rect {
-                    left: first.x,
-                    top: first.y,
-                    right: first.x + width,
-                    bottom: first.y - height,
-                });
-                points.clear();
-            }
-            AnnotationKind::Ink => {
-                if first == last && points.len() <= 2 {
-                    points = vec![
-                        first,
-                        Point {
-                            x: first.x + 0.2,
-                            y: first.y + 0.2,
-                        },
-                    ];
-                }
-            }
-            _ => {
-                if first == last {
-                    return Ok(());
-                }
-                points = vec![first, last];
-            }
-        }
-        self.record(
-            id,
-            page,
-            None,
-            Some(Annotation {
-                kind,
-                color: gesture.color,
-                thickness: gesture.thickness,
-                rects,
-                points,
-                text: gesture.text,
-            }),
-        )
-    }
-
-    fn change(
-        &self,
-        page: usize,
-        before: Option<&Annotation>,
-        after: Option<&Annotation>,
-    ) -> Result<(), PdfError> {
-        if let Some(before) = before {
-            let Some(item) = self
-                .document
-                .annotations(page as u32)?
-                .into_iter()
-                .rev()
-                .find(|item| &item.annotation == before)
-            else {
-                return Err(PdfError::Invalid("This annotation could not be found."));
-            };
-            if let Some(after) = after {
-                self.document
-                    .replace_annotation(page as u32, item.index, after)?;
-            } else {
-                self.document.remove_annotation(page as u32, item.index)?;
-            }
-        } else if let Some(after) = after {
-            self.document.add_annotation(page as u32, after)?;
-        }
-        Ok(())
-    }
-
-    fn record(
-        &mut self,
-        id: TabId,
-        page: usize,
-        before: Option<Annotation>,
-        after: Option<Annotation>,
-    ) -> Result<(), PdfError> {
-        self.change(page, before.as_ref(), after.as_ref())?;
-        self.sequence += 1;
-        self.undo.push_back(Edit {
-            page,
-            before,
-            after,
-            previous: self.revision,
-            revision: self.sequence,
-        });
-        if self.undo.len() > MAX_UNDO {
-            self.undo.pop_front();
-        }
-        self.redo.clear();
-        self.revision = self.sequence;
-        deliver(Event::Edited(id, page, self.saved != self.revision));
-        Ok(())
-    }
-
-    fn replay(&mut self, id: TabId, redo: bool) -> Result<(), PdfError> {
-        if redo {
-            let Some(edit) = self.redo.last() else {
-                return Ok(());
-            };
-            self.change(edit.page, edit.before.as_ref(), edit.after.as_ref())?;
-            let edit = self.redo.pop().unwrap();
-            self.revision = edit.revision;
-            deliver(Event::Edited(id, edit.page, self.saved != self.revision));
-            self.undo.push_back(edit);
-        } else {
-            let Some(edit) = self.undo.back() else {
-                return Ok(());
-            };
-            self.change(edit.page, edit.after.as_ref(), edit.before.as_ref())?;
-            let edit = self.undo.pop_back().unwrap();
-            self.revision = edit.previous;
-            deliver(Event::Edited(id, edit.page, self.saved != self.revision));
-            self.redo.push(edit);
-        }
-        Ok(())
-    }
 }
 
 fn bounds(parts: &[Rect]) -> Option<Rect> {

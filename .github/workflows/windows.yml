@@ -3,7 +3,7 @@ name: Windows checks
 on:
   push:
     branches: [main, 'codex/**']
-    tags: ['v*-beta.*']
+    tags: ['v*-beta.*', 'v[0-9]+.[0-9]+.[0-9]+']
   pull_request:
     branches: [main]
   schedule:
@@ -60,6 +60,8 @@ jobs:
         run: |
           cargo build --release --locked
           if ($LASTEXITCODE) { throw 'Release build failed' }
+          $editor = Start-Process -FilePath ./target/release/tinypdf.exe -ArgumentList '--editor-capabilities' -WindowStyle Hidden -Wait -PassThru
+          if ($editor.ExitCode -ne 0) { throw 'The editor module failed to load' }
           if ($env:GITHUB_REF_TYPE -eq 'tag') {
             $productVersion = (Get-Item ./target/release/tinypdf.exe).VersionInfo.ProductVersion
             if ($env:GITHUB_REF_NAME -cne "v$productVersion") { throw 'Tag does not match the built executable version' }
@@ -121,7 +123,7 @@ jobs:
         with:
           name: tinypdf-windows-x64-candidate
           path: packages
-      - name: Publish Windows preview
+      - name: Publish Windows release
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
@@ -136,6 +138,13 @@ jobs:
             test "$(cat release-state.txt)" = false
             exit
           fi
+          if [[ "$GITHUB_REF_NAME" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            flags=(--latest)
+          elif [[ "$GITHUB_REF_NAME" == v*-beta.* ]]; then
+            flags=(--prerelease --latest=false)
+          else
+            exit 1
+          fi
           gh release create "$GITHUB_REF_NAME" "${assets[@]}" SHA256SUMS.txt \
-            --verify-tag --prerelease --latest=false --title "TinyPDF ${GITHUB_REF_NAME#v}" \
+            --verify-tag "${flags[@]}" --title "TinyPDF ${GITHUB_REF_NAME#v}" \
             --notes-from-tag

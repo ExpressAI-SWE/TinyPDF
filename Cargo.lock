@@ -4273,9 +4273,9 @@ dependencies = [
 
 [[package]]
 name = "serde_json"
-version = "1.0.150"
+version = "1.0.157"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e8014e44b4736ed0538adeecded0fce2a272f22dc9578a7eb6b2d9993c74cfb9"
+checksum = "debc07d7854b58dfc9e9b75c1ed833dbc8fa7e5a1458fc0c7e33d217567eb9cc"
 dependencies = [
  "itoa",
  "memchr",
@@ -4897,7 +4897,7 @@ dependencies = [
 
 [[package]]
 name = "tinypdf"
-version = "1.0.0-beta.3"
+version = "1.0.0"
 dependencies = [
  "arboard",
  "cc",
@@ -4917,8 +4917,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "tinypdf-editor"
+version = "1.0.0"
+dependencies = [
+ "tempfile",
+ "tinypdf-module-abi",
+ "tinypdf-pdf",
+]
+
+[[package]]
 name = "tinypdf-links"
-version = "1.0.0-beta.3"
+version = "1.0.0"
 dependencies = [
  "tempfile",
  "ureq",
@@ -4927,11 +4936,11 @@ dependencies = [
 
 [[package]]
 name = "tinypdf-module-abi"
-version = "1.0.0-beta.3"
+version = "1.0.0"
 
 [[package]]
 name = "tinypdf-pdf"
-version = "1.0.0-beta.3"
+version = "1.0.0"
 dependencies = [
  "firecrawl-pdfium",
  "hayro",
@@ -4946,7 +4955,7 @@ dependencies = [
 
 [[package]]
 name = "tinypdf-printing"
-version = "1.0.0-beta.3"
+version = "1.0.0"
 dependencies = [
  "tinypdf-module-abi",
  "windows-sys 0.61.2",
@@ -4954,7 +4963,7 @@ dependencies = [
 
 [[package]]
 name = "tinypdf-read-tools"
-version = "1.0.0-beta.3"
+version = "1.0.0"
 dependencies = [
  "tinypdf-pdf",
  "windows",

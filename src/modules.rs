@@ -8,12 +8,9 @@ use std::{
     ptr, slice,
 };
 
-#[cfg(not(feature = "static-print"))]
 use std::{path::Path, sync::Mutex};
 
-#[cfg(not(feature = "static-print"))]
 use libloading::os::windows::Library;
-#[cfg(not(feature = "static-print"))]
 use tinypdf_module_abi::Version;
 use tinypdf_module_abi::print as abi;
 
@@ -21,10 +18,8 @@ use crate::pdf::Document;
 
 // Module slots are empty at startup. Failed loads leave the slot empty so
 // users can retry after restoring a missing or damaged application file.
-#[cfg(not(feature = "static-print"))]
 struct ModuleSlot<Api>(Mutex<Option<Api>>);
 
-#[cfg(not(feature = "static-print"))]
 impl<Api: Copy> ModuleSlot<Api> {
     const fn new() -> Self {
         Self(Mutex::new(None))
@@ -78,6 +73,95 @@ impl<Api: Copy> ModuleSlot<Api> {
         *slot = Some(api);
         Ok(api)
     }
+}
+
+#[derive(Clone, Copy)]
+struct EditorApi {
+    capabilities: tinypdf_module_abi::editor::Capabilities,
+    open: tinypdf_module_abi::editor::Open,
+    hit_test: tinypdf_module_abi::editor::HitTest,
+    close: tinypdf_module_abi::editor::Close,
+}
+
+static EDITOR: ModuleSlot<EditorApi> = ModuleSlot::new();
+
+fn editor_api() -> Result<EditorApi, String> {
+    use tinypdf_module_abi::editor;
+
+    EDITOR
+        .get(
+            editor::DLL,
+            b"tinypdf_editor_abi\0",
+            editor::VERSION,
+            |library| unsafe {
+                library.get::<editor::Command>(b"tinypdf_editor_command\0")?;
+                Ok(EditorApi {
+                    capabilities: *library.get(b"tinypdf_editor_capabilities\0")?,
+                    open: *library.get(b"tinypdf_editor_open\0")?,
+                    hit_test: *library.get(b"tinypdf_editor_hit_test\0")?,
+                    close: *library.get(b"tinypdf_editor_close\0")?,
+                })
+            },
+        )
+        .map_err(|error| format!("The optional editor module is unavailable. {error}"))
+}
+
+pub fn editor_capabilities() -> Result<u32, String> {
+    let api = editor_api()?;
+    Ok(unsafe { (api.capabilities)() })
+}
+
+pub(crate) fn editor_hit_test(
+    page: u32,
+    objects: &[crate::pdf::PageObject],
+    point: crate::pdf::Point,
+) -> Result<Option<u32>, String> {
+    use crate::pdf::PageObjectKind;
+    use tinypdf_module_abi::editor;
+
+    let count = u32::try_from(objects.len()).map_err(|_| "Page has too many PDF objects.")?;
+    let api = editor_api()?;
+    let objects: Vec<_> = objects
+        .iter()
+        .map(|object| editor::Object {
+            index: object.index,
+            kind: match object.kind {
+                PageObjectKind::Text => editor::TEXT,
+                PageObjectKind::Path => editor::PATH,
+                PageObjectKind::Image => editor::IMAGE,
+                PageObjectKind::Shading => editor::SHADING,
+                PageObjectKind::Form => editor::FORM,
+                PageObjectKind::Unknown => editor::UNKNOWN,
+            },
+            has_bounds: u32::from(object.bounds.is_some()),
+            bounds: object.bounds.map_or([0.; 4], |rect| {
+                [rect.left, rect.bottom, rect.right, rect.top]
+            }),
+        })
+        .collect();
+    let mut session = ptr::null_mut();
+    let mut index = editor::NO_SELECTION;
+    // The DLL copies the snapshot. The session stays on this thread and is
+    // closed immediately after the hit test, including when that call fails.
+    let open = unsafe { (api.open)(page, objects.as_ptr(), count, &mut session) };
+    if open != editor::OK || session.is_null() {
+        return Err(format!(
+            "Could not inspect PDF objects (editor status {open})."
+        ));
+    }
+    let hit = unsafe { (api.hit_test)(session, point.x, point.y, &mut index) };
+    let close = unsafe { (api.close)(session) };
+    if hit != editor::OK {
+        return Err(format!(
+            "Could not select a PDF object (editor status {hit})."
+        ));
+    }
+    if close != editor::OK {
+        return Err(format!(
+            "Could not close editor session (editor status {close})."
+        ));
+    }
+    Ok((index != editor::NO_SELECTION).then_some(index))
 }
 
 #[cfg(not(feature = "static-print"))]

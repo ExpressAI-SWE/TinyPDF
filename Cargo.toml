@@ -1,14 +1,14 @@
 [workspace]
 resolver = "3"
 members = ["crates/*"]
-default-members = [".", "crates/pdf", "crates/links", "crates/read-tools", "crates/printing", "crates/module-abi"]
+default-members = [".", "crates/pdf", "crates/links", "crates/read-tools", "crates/printing", "crates/editor", "crates/module-abi"]
 
 [features]
 static-print = ["dep:tinypdf-printing"]
 
 [package]
 name = "tinypdf"
-version = "1.0.0-beta.3"
+version = "1.0.0"
 edition = "2024"
 publish = false
 
@@ -19,7 +19,7 @@ arboard = { version = "=3.7.0", default-features = false }
 libloading = "=0.8.9"
 rfd = "=0.17.2"
 serde = { version = "=1.0.229", features = ["derive"] }
-serde_json = "=1.0.150"
+serde_json = "=1.0.157"
 slint = { version = "=1.19.0", default-features = false, features = ["std", "compat-1-2", "backend-winit", "renderer-software", "accessibility", "raw-window-handle-06"] }
 
 [target.'cfg(windows)'.dependencies]

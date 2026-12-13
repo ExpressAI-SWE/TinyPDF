@@ -151,7 +151,7 @@ export component PrintPanel inherits Rectangle {
                                 placeholder-text: "All pages";
                                 enabled: !root.busy;
                             }
-                            Text { text: "Enter a page or range, such as 2–5."; color: ReaderColors.muted; font-size: 11px; }
+                            Text { text: "Example: 2–5. Type current for the preview page."; color: ReaderColors.muted; font-size: 11px; wrap: word-wrap; }
                             Rectangle { height: 4px; }
                             Text { text: "Copies"; color: ReaderColors.ink; font-weight: 650; }
                             copies := Entry {

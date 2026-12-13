@@ -4,10 +4,11 @@ use super::{App, title, with_ui};
 use crate::{
     MainWindow,
     modules::PrintJob,
+    print_options::page_range,
     worker::{Command, TabId},
 };
 use slint::{Image, Rgba8Pixel, SharedPixelBuffer, VecModel};
-use std::{ops::Range, path::PathBuf, rc::Rc};
+use std::{path::PathBuf, rc::Rc};
 
 pub(super) struct PrintSession {
     token: u64,
@@ -129,7 +130,7 @@ impl App {
         ui: &MainWindow,
         token: u64,
         page: u32,
-        result: Result<SharedPixelBuffer<Rgba8Pixel>, String>,
+        result: Result<SharedPixelBuffer<Rgba8Pixel>, crate::pdf::PdfError>,
     ) {
         // A completed preview may belong to a closed panel or an earlier page.
         if !self
@@ -141,7 +142,7 @@ impl App {
         }
         match result {
             Ok(pixels) => ui.set_print_preview(Image::from_rgba8(pixels)),
-            Err(error) => ui.set_print_preview_error(error.into()),
+            Err(error) => ui.set_print_preview_error(error.to_string().into()),
         }
     }
 
@@ -150,10 +151,10 @@ impl App {
         if ui.get_print_busy() || !session.printers.iter().any(|name| name == printer) {
             return;
         }
-        let Some(pages) = page_range(pages, session.count) else {
+        let Some(pages) = page_range(pages, session.count, session.page) else {
             ui.set_print_status(
                 format!(
-                    "Enter a page or range from 1 to {}, or leave Pages blank.",
+                    "Enter a page or range from 1 to {}, type current, or leave Pages blank.",
                     session.count
                 )
                 .into(),
@@ -237,32 +238,6 @@ impl App {
                 ui.set_status_text("Print job sent.".into());
             }
             Err(error) => ui.set_print_status(error.into()),
-        }
-    }
-}
-
-fn page_range(value: &str, count: u32) -> Option<Range<u32>> {
-    let value = value.trim();
-    if value.is_empty() {
-        return Some(0..count);
-    }
-    let (first, last) = value.split_once(['-', '–']).unwrap_or((value, value));
-    let first = first.trim().parse::<u32>().ok()?;
-    let last = last.trim().parse::<u32>().ok()?;
-    (first > 0 && first <= last && last <= count).then(|| first - 1..last)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::page_range;
-
-    #[test]
-    fn page_range_validates_bounds_and_returns_zero_based_pages() {
-        assert_eq!(page_range("", 7), Some(0..7));
-        assert_eq!(page_range("2", 7), Some(1..2));
-        assert_eq!(page_range(" 2 - 5 ", 7), Some(1..5));
-        for value in ["8", "4-2", "0", "1-", "1-3-5", "abc"] {
-            assert_eq!(page_range(value, 7), None);
         }
     }
 }

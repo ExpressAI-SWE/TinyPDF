@@ -1,4 +1,7 @@
-use crate::pdf::Renderer;
+use crate::{
+    pdf::Renderer,
+    reading::{Mode, Reading, Zoom},
+};
 use serde::{Deserialize, Serialize};
 use std::{
     env, fs,
@@ -8,58 +11,6 @@ use std::{
 
 const VERSION: u32 = 1;
 const MAX_RECENT: usize = 32;
-
-#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub enum Mode {
-    #[default]
-    Continuous,
-    Single,
-    Spread,
-}
-
-impl Mode {
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::Continuous => "continuous",
-            Self::Single => "single",
-            Self::Spread => "spread",
-        }
-    }
-}
-
-#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub enum Zoom {
-    Fixed(f32),
-    #[default]
-    FitPage,
-    FitWidth,
-}
-
-#[derive(Clone, Debug, Default, Deserialize, Serialize)]
-#[serde(default)]
-pub struct Reading {
-    pub page: usize,
-    pub fraction: f32,
-    pub zoom: Zoom,
-    pub mode: Mode,
-    pub rotation: u8,
-    pub bookmarks: Vec<usize>,
-}
-
-impl Reading {
-    fn validate(&mut self) {
-        self.fraction = self.fraction.clamp(0., 1.);
-        if let Zoom::Fixed(scale) = &mut self.zoom {
-            *scale = scale.clamp(0.1, 8.);
-        }
-        self.rotation %= 4;
-        self.bookmarks.sort_unstable();
-        self.bookmarks.dedup();
-        self.bookmarks.truncate(1024);
-    }
-}
 
 #[derive(Deserialize, Serialize)]
 pub struct Recent {
@@ -80,6 +31,7 @@ pub struct Settings {
     pub default_zoom: Zoom,
     pub default_mode: Mode,
     pub memory_saver: bool,
+    pub smooth_scroll: Option<bool>,
     pub renderer: Renderer,
     pub pen_color: String,
     pub pen_width: f32,
@@ -99,6 +51,7 @@ impl Default for Settings {
             default_zoom: Zoom::FitPage,
             default_mode: Mode::Continuous,
             memory_saver: false,
+            smooth_scroll: Some(true),
             renderer: Renderer::default(),
             pen_color: "#e65761".into(),
             pen_width: 3.,

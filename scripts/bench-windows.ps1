@@ -166,6 +166,9 @@ $measurements = for ($run = 1; $run -le $Runs; $run++) {
             SampleSeconds = [Math]::Round($idleClock.Elapsed.TotalSeconds, 3)
             WorkingSetBytes = $working
             SampledPeakWorkingSetBytes = $peakWorking
+            # Windows keeps these high-water marks from process creation, including startup.
+            ProcessPeakBytes = $process.PeakWorkingSet64
+            ProcessPeakCommitBytes = $process.PeakPagedMemorySize64
             PrivateBytes = $privateBytes
             PrivateWorkingSetBytes = $privateWorking
             CommittedBytes = $commit

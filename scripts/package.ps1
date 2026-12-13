@@ -147,6 +147,8 @@ try {
     Copy-Item -LiteralPath $binaryFile.FullName -Destination $stagedBinary
     Copy-Item -LiteralPath $pdfium -Destination $stagedLibrary
     if ($windowsTarget) {
+        $editor = Join-Path $binaryFile.DirectoryName 'tinypdf_editor.dll'
+        Copy-Item -LiteralPath $editor -Destination (Join-Path $libraryDir 'tinypdf_editor.dll')
         Copy-Item -LiteralPath $moduleFile.FullName -Destination (Join-Path $libraryDir 'tinypdf_printing.dll')
     }
     Copy-Item -LiteralPath (Join-Path $pdfiumRoot 'LICENSE'), (Join-Path $pdfiumRoot 'VERSION') -Destination $noticesDir

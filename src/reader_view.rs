@@ -4,7 +4,7 @@ use super::{
 use crate::{
     layout::Placement,
     pdf::Renderer,
-    storage::{Mode, Zoom},
+    reading::{Mode, Zoom},
     worker::TILE,
 };
 use slint::{ComponentHandle, Image, Model, VecModel};
@@ -13,14 +13,68 @@ use std::{
     time::{Duration, Instant},
 };
 
-const MAX_TILES: usize = 96;
+use super::MAX_TILES;
+
+fn view_ready(
+    plan: &[Raster],
+    coverage: &[Raster],
+    pages: &[PageSlot],
+    tiles: &[PageTile],
+) -> bool {
+    tiles.len() == plan.len()
+        && plan.iter().zip(tiles).all(|(key, tile)| {
+            tile.bitmap != Image::default()
+                || coverage.iter().zip(pages).any(|(page, slot)| {
+                    page.page == key.page && (slot.failed || slot.coverage != Image::default())
+                })
+        })
+}
+
+fn predict_distance(delta: f32, elapsed: Duration, cost: Duration, height: f32) -> f32 {
+    if elapsed.is_zero() {
+        return 0.;
+    }
+    (delta.abs() * cost.as_secs_f32() / elapsed.as_secs_f32()).min(height.max(0.) * 2.)
+}
+
+fn predicted_pages(
+    first: usize,
+    last: usize,
+    count: usize,
+    forward: bool,
+    depth: usize,
+) -> impl Iterator<Item = usize> {
+    (1..=depth)
+        .map(move |step| (forward, step))
+        .chain([(!forward, 1)])
+        .filter_map(move |(forward, step)| {
+            if forward {
+                last.checked_add(step)
+            } else {
+                first.checked_sub(step)
+            }
+        })
+        .filter(move |page| *page < count)
+}
+
 const MAX_TILE_AXIS: u32 = 512 * 1024;
-const WHEEL_DURATION: Duration = Duration::from_millis(72);
+// A discrete wheel notch should span several screen refreshes. Small
+// precision-trackpad deltas are already interpolated by the input device.
+const WHEEL_DURATION: Duration = Duration::from_millis(112);
 
 pub(super) struct WheelMotion {
     start: f32,
     target: f32,
     time: Instant,
+}
+
+// Accumulate wheel notches in the current direction only. A reversal
+// should move from the displayed position, not chase the previous target.
+fn wheel_target(start: f32, previous: Option<f32>, delta: f32, max: f32) -> f32 {
+    let base = previous
+        .filter(|target| (*target - start) * delta > 0.)
+        .unwrap_or(start);
+    (base + delta).clamp(0., max)
 }
 
 impl App {
@@ -86,26 +140,38 @@ impl App {
             && self.active.is_some_and(|index| {
                 self.tabs[index].opened() && self.tabs[index].reading.mode == Mode::Continuous
             })
-            && crate::platform::animate_scroll();
+            && self
+                .settings
+                .smooth_scroll
+                .unwrap_or_else(crate::platform::animate_scroll);
         if !animate {
             self.wheel(ui, x, y, zoom);
             return;
         }
         let start = self.scroll.1;
-        let target = self
-            .wheel_motion
-            .as_ref()
-            .map_or(start, |motion| motion.target);
-        let target = (target - y).clamp(0., (self.layout.height - self.viewport.1).max(0.));
+        let target = wheel_target(
+            start,
+            self.wheel_motion.as_ref().map(|m| m.target),
+            -y,
+            (self.layout.height - self.viewport.1).max(0.),
+        );
         if target == start {
             self.stop_wheel_motion();
             return;
         }
+        // Respond to the input now, rather than waiting for the timer's first tick.
+        // Only advance a fraction of the new input, never the accumulated backlog.
+        let initial = start + (target - start).clamp(-y.abs(), y.abs()) / 6.;
         self.wheel_motion = Some(WheelMotion {
-            start,
+            start: initial,
             target,
             time: Instant::now(),
         });
+        self.scroll_forward = initial > start;
+        self.scroll.1 = initial;
+        if let Some(index) = self.active {
+            self.scroll_changed(ui, index);
+        }
         if !self.wheel_timer.running() {
             self.wheel_timer.start(
                 slint::TimerMode::Repeated,
@@ -123,7 +189,11 @@ impl App {
             return;
         };
         let progress = (motion.time.elapsed().as_secs_f32() / WHEEL_DURATION.as_secs_f32()).min(1.);
-        let top = motion.start + (motion.target - motion.start) * (1. - (1. - progress).powi(3));
+        let top = if progress == 1. {
+            motion.target
+        } else {
+            motion.start + (motion.target - motion.start) * (1. - (1. - progress).powi(2))
+        };
         if top != self.scroll.1 {
             self.scroll_forward = top > self.scroll.1;
             self.scroll.1 = top;
@@ -214,9 +284,11 @@ impl App {
         tab.horizontal = Some(self.scroll.0);
         if tab.reading.mode == Mode::Continuous {
             if let Some((page, fraction)) = self.layout.anchor(self.scroll.1) {
-                tab.reading.page = page;
+                if tab.reading.page != page {
+                    tab.reading.page = page;
+                    ui.set_page_number((page + 1) as i32);
+                }
                 tab.reading.fraction = fraction;
-                ui.set_page_number((page + 1) as i32);
             }
         } else if let Some(item) = self
             .layout
@@ -226,15 +298,28 @@ impl App {
         {
             tab.reading.fraction = ((self.scroll.1 + 16. - item.y) / item.height).clamp(0., 1.);
         }
-        self.sync_scroll(ui);
-        if !self.scroll_timer.running() {
-            self.scroll_timer.start(
-                slint::TimerMode::SingleShot,
-                Duration::from_millis(8),
-                || {
-                    super::with_ui(|app, ui| app.refresh_viewport(ui, true, true));
-                },
-            );
+        // Move content and schedule newly exposed pixels in the same UI turn.
+        // Full-page rasters already cover every position within their page.
+        let visible = self.layout.visible(self.scroll.1, self.viewport.1);
+        let same_direction = self
+            .motion_sample
+            .is_some_and(|(_, y)| (self.scroll.1 > y) == self.scroll_forward);
+        if !self.staging
+            && same_direction
+            && tab.reading.mode == Mode::Continuous
+            && self.plan.len() == visible.len()
+            && self.plan.iter().zip(visible).all(|(key, item)| {
+                key.page == item.page
+                    && Raster::fits_one_buffer(key.full_width, key.full_height)
+                    && item.x < self.scroll.0 + self.viewport.0
+                    && item.x + item.width > self.scroll.0
+                    && item.y < self.scroll.1 + self.viewport.1
+                    && item.y + item.height > self.scroll.1
+            })
+        {
+            self.sync_scroll(ui);
+        } else {
+            self.refresh_viewport(ui, true, true);
         }
         self.save_later();
     }
@@ -325,8 +410,32 @@ impl App {
     }
 
     pub(super) fn refresh(&mut self, ui: &MainWindow, schedule: bool) {
-        self.scroll_timer.stop();
         self.refresh_viewport(ui, schedule, false);
+    }
+
+    pub(super) fn try_present(&mut self, ui: &MainWindow) {
+        if self.staging
+            && view_ready(
+                &self.plan,
+                &self.coverage,
+                &self.pages.iter().collect::<Vec<_>>(),
+                &self.tiles.iter().collect::<Vec<_>>(),
+            )
+        {
+            self.publish_view(ui);
+        }
+    }
+
+    pub(super) fn publish_view(&mut self, ui: &MainWindow) {
+        if self.staging {
+            ui.set_pages(self.pages.clone().into());
+            ui.set_tiles(self.tiles.clone().into());
+            ui.set_view_pending(false);
+            ui.set_waiting_first(false);
+            self.staging = false;
+        }
+        self.presented.clone_from(&self.coverage);
+        self.sync_scroll(ui);
     }
 
     fn sync_scroll(&self, ui: &MainWindow) {
@@ -343,7 +452,6 @@ impl App {
         let scale = ui.window().scale_factor();
         // Page and tile positions are in document space. Moving the viewport
         // changes two bindings without replacing stationary image model rows.
-        self.sync_scroll(ui);
         let mut old_slots = self.pages.iter().peekable();
         let mut slots = Vec::new();
         let mut plan = Vec::new();
@@ -353,6 +461,23 @@ impl App {
         } else {
             &[]
         };
+        let now = Instant::now();
+        let ahead = if scrolling {
+            self.motion_sample
+                .replace((now, self.scroll.1))
+                .map_or(0., |(then, y)| {
+                    predict_distance(
+                        self.scroll.1 - y,
+                        now.duration_since(then),
+                        self.raster_cost,
+                        self.viewport.1,
+                    )
+                })
+        } else {
+            self.motion_sample = Some((now, self.scroll.1));
+            0.
+        };
+        let mut coverage = Vec::new();
         let mut view_bytes = 0;
         for item in visible {
             let x = item.x - self.scroll.0;
@@ -371,7 +496,14 @@ impl App {
             // Selection and search events refresh their overlays separately.
             // During a scroll, reuse the same image while that page is visible.
             let previous = old_slots.peek().filter(|slot| slot.page == page);
+            if plan.len() >= MAX_TILES {
+                break;
+            }
+            let preview = preview_key(tab, renderer, item.page);
+            coverage.push(preview);
             slots.push(PageSlot {
+                coverage: self.previews.get(preview).unwrap_or_default(),
+                failed: false,
                 page,
                 x: item.x,
                 y: item.y,
@@ -386,6 +518,19 @@ impl App {
                 raster_size(item.width * scale, item.height * scale, MAX_TILE_AXIS);
             let per_x = width as f32 / item.width;
             let per_y = height as f32 / item.height;
+            if Raster::fits_one_buffer(width, height) && plan.len() < MAX_TILES {
+                let key = page_tile(tab, renderer, item.page, (width, height), 0, 0);
+                view_bytes += key.bytes();
+                plan.push(key);
+                tiles.push(PageTile {
+                    x: item.x,
+                    y: item.y,
+                    width: item.width,
+                    height: item.height,
+                    bitmap: Image::default(),
+                });
+                continue;
+            }
             let left = ((-x * per_x).max(0.) as u32 / TILE) * TILE;
             let top = ((-y * per_y).max(0.) as u32 / TILE) * TILE;
             let right = ((self.viewport.0 - x) * per_x).ceil().min(width as f32) as u32;
@@ -413,28 +558,115 @@ impl App {
             }
         }
         // Always fit the visible tiles, with a small reuse budget on smaller windows.
+        let compact = tab.reading.mode == Mode::Continuous
+            && !self.fullscreen
+            && plan
+                .iter()
+                .all(|r| Raster::fits_one_buffer(r.full_width, r.full_height));
         let reserve = if self.settings.memory_saver {
             2 * 1024 * 1024
+        } else if compact {
+            // Keep a small working set when nearby pages can be predicted exactly.
+            4 * 1024 * 1024
         } else {
             super::RASTER_CACHE_BYTES
         };
-        self.cache.set_limit(view_bytes.max(reserve), &plan);
+        let cache_limit = view_bytes.max(reserve);
+        let mut fallback_room = super::PREVIEW_BYTES;
         self.failed.retain(|key, _| {
-            plan.contains(key) || (key.thumbnail && self.rail_range.contains(&key.page))
+            coverage.contains(key)
+                || plan.contains(key)
+                || (key.thumbnail && self.rail_range.contains(&key.page))
         });
         let mut requested = Vec::new();
+        for (slot, key) in slots.iter_mut().zip(&coverage) {
+            let regions = plan.iter().filter(|r| r.page == key.page);
+            let split = regions.clone().nth(1).is_some();
+            let missing = regions.clone().any(|r| !self.cache.contains(*r));
+            if !missing {
+                slot.coverage = Image::default();
+            } else if slot.coverage == Image::default()
+                && let Some((image, bytes)) = self.cache.whole_page(Raster {
+                    preview: false,
+                    ..*key
+                })
+                && bytes <= fallback_room
+            {
+                fallback_room -= bytes;
+                slot.coverage = image;
+            }
+            slot.failed = regions.clone().any(|r| self.failed.get(r) == Some(&2));
+            // A fast scroll may reveal only a narrow strip of a large page.
+            // Prefer complete coverage if the predicted movement spans a viewport.
+            let moving_fast = ahead >= self.viewport.1.max(1.);
+            if (split
+                || (moving_fast
+                    && regions
+                        .clone()
+                        .any(|r| !Raster::fits_one_buffer(r.full_width, r.full_height))))
+                && slot.coverage == Image::default()
+                && self.failed.get(key).copied().unwrap_or(0) < 2
+                && missing
+            {
+                requested.push(*key);
+            }
+        }
+        self.cache.set_limit(cache_limit, &plan);
+        self.coverage = coverage;
         for (&key, tile) in plan.iter().zip(&mut tiles) {
             if let Some(image) = self.cache.get(key) {
                 tile.bitmap = image;
             } else {
-                // A failed replacement should still leave the last committed tile visible.
-                tile.bitmap = self.cache.previous_revision(key).unwrap_or_default();
+                // Never display pixels from before a deletion or rotation.
                 if self.failed.get(&key).copied().unwrap_or(0) < 2 {
                     requested.push(key);
                 }
             }
         }
-        if self.plan == plan {
+        // Commit the initial refinement together on fit-page slides. During
+        // panning, keep already sharp pixels while the leading edge fills in.
+        for slot in &slots {
+            if slot.coverage != Image::default()
+                && !slot.failed
+                && slot.width <= self.viewport.0
+                && slot.height <= self.viewport.1
+                && requested
+                    .iter()
+                    .any(|key| !key.preview && key.page == slot.page as usize)
+            {
+                for (tile, _) in tiles
+                    .iter_mut()
+                    .zip(&plan)
+                    .filter(|(_, k)| k.page == slot.page as usize)
+                {
+                    tile.bitmap = Image::default();
+                }
+            }
+        }
+        // Keep Slint bound to the last coherent frame until every exposed region
+        // has real coverage. Superseded plans reuse the same staging models.
+        let pending = !view_ready(&plan, &self.coverage, &slots, &tiles);
+        if pending {
+            if !self.staging {
+                self.pages = Rc::new(VecModel::default());
+                self.tiles = Rc::new(VecModel::default());
+                self.staging = true;
+            }
+            let retain = !self.presented.is_empty()
+                && self.presented.iter().all(|key| {
+                    key.tab == tab.id
+                        && key.renderer == renderer
+                        && key.revision == tab.revision.get(&key.page).copied().unwrap_or_default()
+                });
+            if !retain {
+                self.presented.clear();
+                ui.set_pages(Default::default());
+                ui.set_tiles(Default::default());
+            }
+            ui.set_view_pending(true);
+            ui.set_waiting_first(!retain);
+        }
+        if self.tiles.row_count() == tiles.len() {
             for (index, tile) in tiles.into_iter().enumerate() {
                 if self.tiles.row_data(index).as_ref() != Some(&tile) {
                     self.tiles.set_row_data(index, tile);
@@ -443,12 +675,7 @@ impl App {
         } else {
             self.tiles.set_vec(tiles);
         }
-        let same_pages = self.pages.row_count() == slots.len()
-            && slots.iter().enumerate().all(|(i, slot)| {
-                self.pages
-                    .row_data(i)
-                    .is_some_and(|old| old.page == slot.page)
-            });
+        let same_pages = self.pages.row_count() == slots.len();
         if same_pages {
             for (index, slot) in slots.into_iter().enumerate() {
                 if self.pages.row_data(index).as_ref() != Some(&slot) {
@@ -459,13 +686,69 @@ impl App {
             self.pages.set_vec(slots);
         }
         let visible_jobs = requested.len();
-        let mut prefetch_bytes = self.cache.limit - view_bytes;
+        // Predict complete adjacent pages even when final tiles fill the entire budget.
+        let mut prefetch_bytes = cache_limit - view_bytes;
+        let preview_limit = if compact {
+            2 * 1024 * 1024
+        } else {
+            super::PREVIEW_BYTES
+        };
+        self.previews.set_limit(preview_limit, &self.coverage);
+        let mut preview_room = preview_limit
+            .saturating_sub(self.coverage.iter().map(|key| key.bytes()).sum::<usize>());
+        if !self.settings.memory_saver && !self.coverage.is_empty() {
+            let first = self.coverage.first().unwrap().page;
+            let last = self.coverage.last().unwrap().page;
+            let slides = self.fullscreen || tab.reading.mode != Mode::Continuous;
+            let depth = if slides {
+                2
+            } else {
+                1 + (ahead / self.viewport.1.max(1.)).floor() as usize
+            };
+            for page in predicted_pages(first, last, tab.sizes.len(), self.scroll_forward, depth) {
+                // Continuous layout shares a scale even for mixed-size pages.
+                let exact_size = match tab.reading.mode {
+                    Mode::Continuous => self.layout.pages.get(page).map(|item| {
+                        raster_size(item.width * scale, item.height * scale, MAX_TILE_AXIS)
+                    }),
+                    Mode::Single if tab.sizes[page] == tab.sizes[first] => {
+                        plan.first().map(|key| (key.full_width, key.full_height))
+                    }
+                    _ => None,
+                };
+                if let Some(size) = exact_size
+                    && Raster::fits_one_buffer(size.0, size.1)
+                {
+                    let exact = page_tile(tab, renderer, page, size, 0, 0);
+                    if exact.bytes() <= prefetch_bytes {
+                        prefetch_bytes -= exact.bytes();
+                        if !self.cache.contains(exact) {
+                            requested.push(exact);
+                        }
+                        continue;
+                    }
+                    if self.cache.contains(exact) {
+                        continue;
+                    }
+                }
+                let key = preview_key(tab, renderer, page);
+                if key.bytes() > preview_room {
+                    break;
+                }
+                preview_room -= key.bytes();
+                if !self.previews.contains(key) {
+                    requested.push(key);
+                }
+            }
+        }
         // Extend look-ahead while scrolling through an already painted view.
         // After a page jump, one row per direction keeps speculative decodes
         // from stacking up while the reader is waiting for the new viewport.
-        let extend_prefetch = scrolling && visible_jobs == 0;
+        let extend_prefetch = ahead > 0. && visible_jobs == 0;
         if !self.settings.memory_saver && tab.opened() && tab.reading.mode == Mode::Continuous {
-            for (forward, ahead) in [(self.scroll_forward, true), (!self.scroll_forward, false)] {
+            for (forward, leading_direction) in
+                [(self.scroll_forward, true), (!self.scroll_forward, false)]
+            {
                 let (top, height) = (self.scroll.1, self.viewport.1);
                 let leading = if forward { top } else { top - height };
                 let nearby = self.layout.visible(leading, height * 2.);
@@ -475,7 +758,14 @@ impl App {
                     } else {
                         &nearby[nearby.len() - 1 - offset]
                     };
+                    // Distant pages use compact coverage. Reserve full detail for the current page.
+                    if !self.coverage.iter().any(|key| key.page == item.page) {
+                        continue;
+                    }
                     let size = raster_size(item.width * scale, item.height * scale, MAX_TILE_AXIS);
+                    if Raster::fits_one_buffer(size.0, size.1) {
+                        continue;
+                    }
                     let Some((columns, row)) =
                         offscreen_row(item, size, self.scroll, self.viewport, forward)
                     else {
@@ -489,7 +779,7 @@ impl App {
                         }
                         let edge = item.y + row as f32 * item.height / size.1 as f32;
                         let end = edge + TILE as f32 * item.height / size.1 as f32;
-                        if ordinal > 0 && (edge >= top + height * 2. || end <= top - height) {
+                        if ordinal > 0 && (edge >= top + height + ahead || end <= top - ahead) {
                             break;
                         }
                         for col in columns.clone().step_by(TILE as usize) {
@@ -501,12 +791,12 @@ impl App {
                             let bytes = (region.width * region.height * 4) as usize;
                             if bytes <= prefetch_bytes {
                                 prefetch_bytes -= bytes;
-                                if !self.cache.contains(key) {
+                                if !self.cache.contains(key) && !requested.contains(&key) {
                                     requested.push(key);
                                 }
                             }
                         }
-                        if !ahead || !extend_prefetch {
+                        if !leading_direction || !extend_prefetch {
                             break 'pages;
                         }
                     }
@@ -519,7 +809,7 @@ impl App {
                 let Some(&(mut width, mut height)) = tab.sizes.get(page) else {
                     break;
                 };
-                if tab.reading.rotation % 2 != 0 {
+                if !tab.reading.rotation.is_multiple_of(2) {
                     std::mem::swap(&mut width, &mut height);
                 }
                 let ratio = (110. / width).min(130. / height) * scale.min(2.);
@@ -534,6 +824,7 @@ impl App {
                     full_height: height,
                     x: 0,
                     y: 0,
+                    preview: false,
                     thumbnail: true,
                 };
                 if let Some(image) = self.thumbnails.get(key) {
@@ -548,8 +839,12 @@ impl App {
                 }
             }
         }
-        self.plan = plan;
         let id = tab.id;
+        self.plan = plan;
+        if !pending {
+            self.publish_view(ui);
+        }
+        self.trace_view();
         if schedule
             && (self.render_tab != id
                 || requested != self.requested
@@ -586,6 +881,26 @@ impl App {
     }
 }
 
+// Fixed long edge keeps the key valid across window, DPI and zoom changes.
+fn preview_key(tab: &Tab, renderer: Renderer, page: usize) -> Raster {
+    let (mut w, mut h) = tab.sizes[page];
+    if !tab.reading.rotation.is_multiple_of(2) {
+        std::mem::swap(&mut w, &mut h);
+    }
+    let scale = 640.0 / w.max(h);
+    Raster {
+        preview: true,
+        ..page_tile(
+            tab,
+            renderer,
+            page,
+            raster_size(w * scale, h * scale, 640),
+            0,
+            0,
+        )
+    }
+}
+
 fn page_tile(
     tab: &Tab,
     renderer: Renderer,
@@ -604,6 +919,7 @@ fn page_tile(
         full_height,
         x,
         y,
+        preview: false,
         thumbnail: false,
     }
 }
@@ -651,6 +967,92 @@ fn raster_size(width: f32, height: f32, max: u32) -> (u32, u32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn incomplete_view_waits_for_every_page_or_explicit_failure() {
+        let first = Raster {
+            tab: 1,
+            renderer: Renderer::Pdfium,
+            page: 0,
+            rotation: 0,
+            revision: 0,
+            full_width: 2000,
+            full_height: 1000,
+            x: 0,
+            y: 0,
+            preview: false,
+            thumbnail: false,
+        };
+        let second = Raster { page: 1, ..first };
+        let plan = [first, Raster { x: TILE, ..first }, second];
+        let coverage = [
+            Raster {
+                preview: true,
+                ..first
+            },
+            Raster {
+                preview: true,
+                ..second
+            },
+        ];
+        let mut slots = [
+            PageSlot::default(),
+            PageSlot {
+                page: 1,
+                ..Default::default()
+            },
+        ];
+        let mut tiles = vec![PageTile::default(); 3];
+        let image = Image::from_rgba8(slint::SharedPixelBuffer::new(1, 1));
+        tiles[0].bitmap = image.clone();
+        assert!(!view_ready(&plan, &coverage, &slots, &tiles));
+        slots[0].coverage = image.clone();
+        assert!(!view_ready(&plan, &coverage, &slots, &tiles));
+        slots[1].failed = true;
+        assert!(view_ready(&plan, &coverage, &slots, &tiles));
+        slots[1].failed = false;
+        tiles[2].bitmap = image;
+        assert!(view_ready(&plan, &coverage, &slots, &tiles));
+    }
+
+    #[test]
+    fn wheel_reversal_discards_untravelled_distance() {
+        assert_eq!(wheel_target(100., Some(250.), -50., 500.), 50.);
+        assert_eq!(wheel_target(100., Some(250.), 50., 500.), 300.);
+        assert_eq!(wheel_target(10., Some(100.), -50., 500.), 0.);
+        assert_eq!(wheel_target(450., None, 100., 500.), 500.);
+    }
+
+    #[test]
+    fn predictions_reverse_and_stay_in_bounds() {
+        assert_eq!(
+            predicted_pages(3, 4, 7, true, 2).collect::<Vec<_>>(),
+            [5, 6, 2]
+        );
+        assert_eq!(
+            predicted_pages(1, 2, 4, false, 2).collect::<Vec<_>>(),
+            [0, 3]
+        );
+        assert_eq!(predicted_pages(0, 0, 1, true, 2).count(), 0);
+        assert_eq!(
+            predict_distance(
+                -100.,
+                Duration::from_millis(10),
+                Duration::from_millis(50),
+                400.
+            ),
+            500.
+        );
+        assert_eq!(
+            predict_distance(
+                5000.,
+                Duration::from_millis(10),
+                Duration::from_secs(1),
+                400.
+            ),
+            800.
+        );
+    }
 
     #[test]
     fn prefetch_stays_outside_the_view_and_prefers_the_adjacent_row() {

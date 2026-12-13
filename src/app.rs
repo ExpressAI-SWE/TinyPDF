@@ -3,13 +3,12 @@ use crate::{
     layout::Layout,
     links::DownloadedPdf,
     pdf::{OutlineEntry, PageCoordinates, Point, Rect},
-    storage::{Reading, Settings, Zoom},
-    worker::{Command, Event, Gesture, Match, Raster, TabId, Worker},
+    reading::{Reading, Zoom},
+    recent_files::{self, title},
+    storage::Settings,
+    worker::{Command, EditorSelection, Event, Gesture, Match, Raster, TabId, Worker},
 };
-use slint::{
-    CloseRequestResponse, ComponentHandle, Image, Model, Rgba8Pixel, SharedPixelBuffer, Timer,
-    TimerMode, VecModel,
-};
+use slint::{CloseRequestResponse, ComponentHandle, Image, Model, Timer, TimerMode, VecModel};
 use std::{
     cell::RefCell,
     collections::{HashMap, VecDeque},
@@ -19,6 +18,8 @@ use std::{
     time::{Duration, Instant},
 };
 
+#[path = "editor_controls.rs"]
+mod editor_controls;
 #[path = "feedback.rs"]
 mod feedback;
 #[cfg(windows)]
@@ -28,9 +29,14 @@ mod print_controls;
 mod reader_controls;
 #[path = "reader_view.rs"]
 mod reader_view;
+#[path = "tile_cache.rs"]
+mod tile_cache;
 
+use tile_cache::TileCache;
+
+use crate::worker::MAX_TILES;
+use crate::worker::budget::{DETAIL as RASTER_CACHE_BYTES, PREVIEWS as PREVIEW_BYTES, THUMBNAILS};
 const MAX_TABS: usize = 32;
-const RASTER_CACHE_BYTES: usize = 24 * 1024 * 1024;
 
 thread_local! {
     static APP: RefCell<Option<App>> = const { RefCell::new(None) };
@@ -45,8 +51,45 @@ fn with_ui<T>(callback: impl FnOnce(&mut App, &MainWindow) -> T) -> Option<T> {
     })
 }
 
-pub fn deliver(event: Event) {
-    with_ui(|app, ui| app.event(ui, event));
+fn deliver(event: Event) {
+    with_ui(|app, ui| {
+        let raster = matches!(event, Event::Tile(..) | Event::TileFailed(..));
+        app.event(ui, event);
+        if raster {
+            app.try_present(ui);
+            app.trace_view();
+        }
+    });
+}
+
+// One outstanding notification per batch. A bounded FIFO preserves ordering
+// between edits, page geometry, pixels and selection events.
+fn completion_sink() -> impl Fn(Event) + Send + 'static {
+    use std::sync::{Condvar, Mutex};
+    let queue = Arc::new((Mutex::new(VecDeque::new()), Condvar::new()));
+    move |event| {
+        let mut events = queue.0.lock().unwrap();
+        while events.len() >= 32 {
+            events = queue.1.wait(events).unwrap();
+        }
+        let notify = events.is_empty();
+        events.push_back(event);
+        drop(events);
+        if notify {
+            let pending = queue.clone();
+            if slint::invoke_from_event_loop(move || {
+                let batch = std::mem::take(&mut *pending.0.lock().unwrap());
+                pending.1.notify_one();
+                for event in batch {
+                    deliver(event);
+                }
+            })
+            .is_err()
+            {
+                queue.0.lock().unwrap().clear();
+            }
+        }
+    }
 }
 
 pub fn run(
@@ -56,7 +99,7 @@ pub fn run(
     let ui = MainWindow::new()?;
     ui.set_ocr_available(cfg!(windows));
     ui.set_windows_settings_available(cfg!(windows));
-    let worker = Worker::start()?;
+    let worker = Worker::start(completion_sink())?;
     let path = crate::storage::path();
     let settings = Settings::load(&path);
     let pages = Rc::new(VecModel::default());
@@ -81,15 +124,24 @@ pub fn run(
         layout: Layout::default(),
         viewport: (900., 620.),
         scroll: (0., 0.),
-        cache: Cache::new(RASTER_CACHE_BYTES),
-        thumbnails: Cache::new(2 * 1024 * 1024),
+        previews: TileCache::new(PREVIEW_BYTES),
+        coverage: Vec::new(),
+        presented: Vec::new(),
+        staging: false,
+        cache: TileCache::new(RASTER_CACHE_BYTES),
+        thumbnails: TileCache::new(THUMBNAILS),
         plan: Vec::new(),
         failed: HashMap::new(),
         scroll_forward: true,
+        motion_sample: None,
+        raster_cost: Duration::ZERO,
         requested: Vec::new(),
         render_tab: 0,
         render_visible: 0,
         drag: None,
+        editor_open: false,
+        editor_insert: false,
+        editor_request: 0,
         prompt: None,
         #[cfg(windows)]
         print: None,
@@ -104,10 +156,10 @@ pub fn run(
         fullscreen_timer: Timer::default(),
         layout_timer: Timer::default(),
         render_retry_timer: Timer::default(),
-        scroll_timer: Timer::default(),
         wheel_timer: Timer::default(),
         wheel_motion: None,
         clipboard: None,
+        trace: std::env::var_os("TINYPDF_RENDER_TRACE").map(|_| Instant::now()),
         show_timing,
     };
     APP.with(|state| state.replace(Some(app)));
@@ -118,6 +170,22 @@ pub fn run(
     });
     ui.on_go_to_page(|page| {
         with_ui(|app, ui| app.go_to(ui, page.saturating_sub(1).max(0) as usize));
+    });
+    ui.on_submit_page_number(|input| {
+        with_ui(|app, ui| {
+            let Some(tab) = app.active.and_then(|index| app.tabs.get(index)) else {
+                return;
+            };
+            if !tab.opened() {
+                return;
+            }
+            let count = tab.sizes.len();
+            if let Some(page) = crate::page_number::parse(input.as_str(), count) {
+                app.go_to(ui, page);
+            } else {
+                ui.set_status_text(format!("Enter a whole page number from 1 to {count}.").into());
+            }
+        });
     });
     ui.on_select_tab(|index| {
         with_ui(|app, ui| app.activate(ui, index as usize));
@@ -140,6 +208,12 @@ pub fn run(
     });
     ui.on_input_submit(|value| {
         with_ui(|app, ui| app.input_submit(ui, value.to_string()));
+    });
+    ui.on_replace_text(|replacement| {
+        with_ui(|app, ui| app.replace_editor_text(ui, replacement.into()));
+    });
+    ui.on_insert_text(|text| {
+        with_ui(|app, ui| app.insert_editor_text(ui, text.into()));
     });
     ui.on_zoom_to(|percent| {
         if percent.is_finite() {
@@ -228,7 +302,7 @@ pub fn run(
                     ui,
                     Prompt::Exit,
                     "Close TinyPDF?",
-                    "Discard unsaved annotations and close all tabs?",
+                    "Discard unsaved changes and close all tabs?",
                 );
                 return CloseRequestResponse::KeepWindowShown;
             }
@@ -280,13 +354,6 @@ fn is_pdf(path: &Path) -> bool {
         .is_some_and(|ext| ext.eq_ignore_ascii_case("pdf"))
 }
 
-fn title(path: &Path) -> String {
-    path.file_name()
-        .unwrap_or(path.as_os_str())
-        .to_string_lossy()
-        .into_owned()
-}
-
 fn absolute(path: PathBuf) -> PathBuf {
     std::fs::canonicalize(&path)
         .or_else(|_| std::path::absolute(&path))
@@ -320,6 +387,8 @@ struct Tab {
     outline: Option<Vec<OutlineEntry>>,
     search: Search,
     selection: Option<(usize, Vec<Rect>)>,
+    editor_selection: Option<EditorSelection>,
+    editor_anchor: Option<editor_controls::InsertionPoint>,
 }
 
 enum DocumentLoad {
@@ -384,15 +453,24 @@ struct App {
     layout: Layout,
     viewport: (f32, f32),
     scroll: (f32, f32),
-    cache: Cache,
-    thumbnails: Cache,
+    previews: TileCache,
+    coverage: Vec<Raster>,
+    presented: Vec<Raster>,
+    staging: bool,
+    cache: TileCache,
+    thumbnails: TileCache,
     plan: Vec<Raster>,
     failed: HashMap<Raster, u8>,
     scroll_forward: bool,
+    motion_sample: Option<(Instant, f32)>,
+    raster_cost: Duration,
     requested: Vec<Raster>,
     render_tab: TabId,
     render_visible: usize,
     drag: Option<Drag>,
+    editor_open: bool,
+    editor_insert: bool,
+    editor_request: u64,
     prompt: Option<Prompt>,
     #[cfg(windows)]
     print: Option<print_controls::PrintSession>,
@@ -407,14 +485,57 @@ struct App {
     fullscreen_timer: Timer,
     layout_timer: Timer,
     render_retry_timer: Timer,
-    scroll_timer: Timer,
     wheel_timer: Timer,
     wheel_motion: Option<reader_view::WheelMotion>,
     clipboard: Option<arboard::Clipboard>,
+    trace: Option<Instant>,
     show_timing: Option<Instant>,
 }
 
 impl App {
+    fn trace_view(&self) {
+        let Some(start) = self.trace else { return };
+        if self.plan.is_empty() {
+            return;
+        }
+        let mut missing = 0;
+        let mut final_tiles = 0;
+        let mut area = 0.;
+        for (i, key) in self.plan.iter().enumerate() {
+            let Some(tile) = self.tiles.row_data(i) else {
+                continue;
+            };
+            if tile.bitmap != Image::default() {
+                final_tiles += 1;
+            } else if !self.coverage.iter().enumerate().any(|(n, k)| {
+                k.page == key.page
+                    && self
+                        .pages
+                        .row_data(n)
+                        .is_some_and(|s| s.coverage != Image::default())
+            }) {
+                missing += 1;
+                let x = tile.x - self.scroll.0;
+                let y = tile.y - self.scroll.1;
+                area += ((x + tile.width).min(self.viewport.0) - x.max(0.)).max(0.)
+                    * ((y + tile.height).min(self.viewport.1) - y.max(0.)).max(0.);
+            }
+        }
+        eprintln!(
+            "view_us={} page={} missing={} missing_px={} final={} total={} detail_bytes={} preview_bytes={} thumb_bytes={} staging={}",
+            start.elapsed().as_micros(),
+            self.plan[0].page,
+            missing,
+            area,
+            final_tiles,
+            self.plan.len(),
+            self.cache.bytes(),
+            self.previews.bytes(),
+            self.thumbnails.bytes(),
+            u8::from(self.staging)
+        );
+    }
+
     fn queue_relayout(&self) {
         // Merge incoming dimension batches and resize events into one layout per frame.
         if !self.layout_timer.running() {
@@ -456,6 +577,8 @@ impl App {
             outline: None,
             search: Search::default(),
             selection: None,
+            editor_selection: None,
+            editor_anchor: None,
         });
     }
 
@@ -504,16 +627,22 @@ impl App {
         }
         self.drag = None;
         if self.active != Some(index) {
+            self.close_editor(ui);
             #[cfg(windows)]
             self.worker.send(Command::StopSpeech);
             // Drawing tools apply only to the tab on which they were activated.
             self.tool = "select".into();
             ui.set_annotation_tool("select".into());
-            self.cache.clear();
-            self.thumbnails.clear();
+            if self.settings.memory_saver {
+                self.previews.clear();
+                self.cache.clear();
+                self.thumbnails.clear();
+            }
             self.requested.clear();
             self.failed.clear();
             self.scroll_forward = true;
+            self.motion_sample = None;
+            self.raster_cost = Duration::ZERO;
             self.rail_range = 0..8;
             self.tiles.set_vec(Vec::new());
         }
@@ -671,6 +800,14 @@ impl App {
         ui.set_default_fit_width(self.settings.default_zoom == Zoom::FitWidth);
         ui.set_default_reading_mode(self.settings.default_mode.label().into());
         ui.set_memory_saver(self.settings.memory_saver);
+        ui.set_scroll_mode(
+            match self.settings.smooth_scroll {
+                Some(true) => "on",
+                Some(false) => "off",
+                None => "system",
+            }
+            .into(),
+        );
         ui.set_pdf_renderer(self.settings.renderer.id().into());
     }
 
@@ -716,18 +853,24 @@ impl App {
             ui.set_print_available(false);
         }
         ui.set_sidebar_open(self.settings.sidebar);
+        self.sync_editor_controls(ui);
         self.sync_load(ui);
     }
 
     fn recent(&self, ui: &MainWindow) {
+        let labels = recent_files::labels(
+            self.settings
+                .recent
+                .iter()
+                .take(5)
+                .map(|item| item.path.as_path()),
+        );
         ui.set_recent_items(
             Rc::new(VecModel::from(
-                self.settings
-                    .recent
-                    .iter()
-                    .take(5)
-                    .map(|item| SidebarItem {
-                        label: title(&item.path).into(),
+                labels
+                    .into_iter()
+                    .map(|label| SidebarItem {
+                        label: label.into(),
                         page: 0,
                         thumbnail: Image::default(),
                     })
@@ -750,11 +893,17 @@ impl App {
                 ui,
                 Prompt::Close(tab.id),
                 "Close document?",
-                "Discard unsaved annotations in this tab?",
+                "Discard unsaved changes in this tab?",
             );
             return;
         }
+        if self.active == Some(index) {
+            self.close_editor(ui);
+        }
         let tab = self.tabs.remove(index);
+        self.cache.remove_tab(tab.id);
+        self.thumbnails.remove_tab(tab.id);
+        self.previews.remove_tab(tab.id);
         if tab.opened() && tab.downloaded.is_none() {
             self.settings.record(tab.path, tab.reading);
         }
@@ -769,11 +918,15 @@ impl App {
                 if self.fullscreen {
                     self.toggle_fullscreen(ui);
                 }
+                self.previews.clear();
                 self.cache.clear();
                 self.thumbnails.clear();
                 self.requested.clear();
                 self.failed.clear();
                 self.plan.clear();
+                self.coverage.clear();
+                self.presented.clear();
+                self.publish_view(ui);
                 self.pages.set_vec(Vec::new());
                 self.tiles.set_vec(Vec::new());
                 self.render_tab = 0;
@@ -830,166 +983,5 @@ impl App {
         if let Err(error) = self.settings.save(&self.settings_path) {
             ui.set_status_text(format!("Could not save reading session: {error}").into());
         }
-    }
-}
-
-struct Cache {
-    entries: VecDeque<(Raster, Image, usize)>,
-    bytes: usize,
-    limit: usize,
-}
-
-impl Cache {
-    fn new(limit: usize) -> Self {
-        Self {
-            entries: VecDeque::new(),
-            bytes: 0,
-            limit,
-        }
-    }
-
-    fn clear(&mut self) {
-        self.entries.clear();
-        self.bytes = 0;
-    }
-
-    fn set_limit(&mut self, bytes: usize, visible: &[Raster]) {
-        self.limit = bytes;
-        self.make_room(0, visible);
-    }
-
-    fn make_room(&mut self, bytes: usize, visible: &[Raster]) {
-        while self.bytes + bytes > self.limit {
-            let Some(index) = self
-                .entries
-                .iter()
-                .position(|(key, _, _)| !visible.contains(key))
-            else {
-                break;
-            };
-            self.bytes -= self.entries.remove(index).unwrap().2;
-        }
-    }
-
-    fn contains(&self, key: Raster) -> bool {
-        self.entries.iter().any(|(item, _, _)| *item == key)
-    }
-
-    fn get(&mut self, key: Raster) -> Option<Image> {
-        let index = self.entries.iter().position(|(item, _, _)| *item == key)?;
-        let entry = self.entries.remove(index)?;
-        let image = entry.1.clone();
-        self.entries.push_back(entry);
-        Some(image)
-    }
-
-    fn previous_revision(&self, key: Raster) -> Option<Image> {
-        self.entries.iter().rev().find_map(|(old, image, _)| {
-            (old.revision < key.revision
-                && Raster {
-                    revision: key.revision,
-                    ..*old
-                } == key)
-                .then(|| image.clone())
-        })
-    }
-
-    fn insert(&mut self, key: Raster, pixels: SharedPixelBuffer<Rgba8Pixel>, visible: &[Raster]) {
-        let bytes = (pixels.width() * pixels.height() * 4) as usize;
-        if bytes > self.limit || self.contains(key) {
-            return;
-        }
-        self.make_room(bytes, visible);
-        if self.bytes + bytes > self.limit {
-            return;
-        }
-        self.entries
-            .push_back((key, Image::from_rgba8(pixels), bytes));
-        self.bytes += bytes;
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn annotation_fallback_uses_only_the_matching_older_tile() {
-        let tile = Raster {
-            tab: 1,
-            renderer: crate::pdf::Renderer::Pdfium,
-            page: 0,
-            rotation: 0,
-            revision: 1,
-            full_width: 1,
-            full_height: 1,
-            x: 0,
-            y: 0,
-            thumbnail: false,
-        };
-        let mut cache = Cache::new(4);
-        cache.insert(tile, SharedPixelBuffer::new(1, 1), &[]);
-        assert!(
-            cache
-                .previous_revision(Raster {
-                    revision: 2,
-                    ..tile
-                })
-                .is_some()
-        );
-        assert!(cache.previous_revision(tile).is_none());
-        assert!(
-            cache
-                .previous_revision(Raster {
-                    rotation: 1,
-                    revision: 2,
-                    ..tile
-                })
-                .is_none()
-        );
-    }
-
-    #[test]
-    fn shrinking_and_inserting_protect_the_incoming_viewport() {
-        let retained = Raster {
-            tab: 1,
-            renderer: crate::pdf::Renderer::Pdfium,
-            page: 1,
-            rotation: 0,
-            revision: 0,
-            full_width: 1,
-            full_height: 1,
-            x: 0,
-            y: 0,
-            thumbnail: false,
-        };
-        let obsolete = Raster {
-            page: 0,
-            ..retained
-        };
-        let incoming = Raster {
-            page: 2,
-            ..retained
-        };
-        let mut cache = Cache::new(12);
-        for key in [retained, obsolete, incoming] {
-            cache.insert(key, SharedPixelBuffer::new(1, 1), &[]);
-        }
-        let visible = [retained, incoming];
-        cache.set_limit(8, &visible);
-        assert!(cache.contains(retained));
-        assert!(cache.contains(incoming));
-        assert!(!cache.contains(obsolete));
-        cache.insert(obsolete, SharedPixelBuffer::new(1, 1), &visible);
-        assert_eq!(cache.bytes, 8);
-        assert!(!cache.contains(obsolete));
-        cache.insert(
-            obsolete,
-            SharedPixelBuffer::new(1, 1),
-            &[obsolete, incoming],
-        );
-        assert!(cache.contains(obsolete));
-        assert!(cache.contains(incoming));
-        assert!(!cache.contains(retained));
     }
 }

@@ -2,11 +2,14 @@
 
 import argparse
 import contextlib
+import hashlib
+import json
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import os
 from pathlib import Path
 import shutil
 import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -31,12 +34,15 @@ def wait_for(label, read, timeout=12):
 
 
 @contextlib.contextmanager
-def launch(executable, documents, theme, extra_env=None):
+def launch(executable, documents, theme, extra_env=None, options=None):
     with tempfile.TemporaryDirectory(prefix="tinypdf-stress-") as profile:
         settings = Path(profile) / "session.json"
-        settings.write_text(f'{{"version":1,"dark":{str(theme == "dark").lower()}}}', encoding="utf-8")
+        settings.write_text(json.dumps({"version": 1, "dark": theme == "dark", **(options or {})}),
+                            encoding="utf-8")
         env = {**os.environ, "TINYPDF_DATA_DIR": profile, **(extra_env or {})}
-        process = subprocess.Popen([executable, *documents], env=env)
+        # GUI-subsystem binaries need an explicit inherited handle on Windows.
+        process = subprocess.Popen([executable, *documents], env=env,
+                                   stderr=sys.stderr if env.get("TINYPDF_RENDER_TRACE") else None)
         try:
             app = Application(backend="uia").connect(process=process.pid, timeout=15)
             window = app.window(title="TinyPDF")
@@ -277,6 +283,112 @@ def check_pdf_links(executable, fixture, scratch):
             thread.join(timeout=4)
 
 
+def reading_scroll(args):
+    """One physical wheel notch at a time, including direction changes and reading pauses."""
+    import statistics
+    import win32ui
+
+    zoom = {"fixed": args.zoom_percent / 100} if args.zoom_percent else "fit_width"
+    with launch(args.exe, args.pdf, args.theme,
+                options={"default_mode": "continuous", "default_zoom": zoom}) as (window, process):
+        wait_for("first page", lambda: rendered_paper(window, 1))
+        time.sleep(.6)
+        x, y = viewport_center(window.handle)
+        dc = win32gui.GetDC(0)
+        screen = win32ui.CreateDCFromHandle(dc)
+        capture = screen.CreateCompatibleDC()
+        bitmap = win32ui.CreateBitmap()
+        # Narrow vertical sample inside the page, clear of the cursor and scroll bar.
+        size = (32, 360)
+        bitmap.CreateCompatibleBitmap(screen, *size)
+        old = capture.SelectObject(bitmap)
+
+        def sample():
+            capture.BitBlt((0, 0), size, screen, (x - 210, y - 155), win32con.SRCCOPY)
+            return bitmap.GetBitmapBits(True)
+
+        first, intervals, counts = [], [], []
+        blanks = frames = 0
+        cpu = cpu_seconds(process)
+        try:
+            previous = sample()
+            sequence = [(-1, 12), (1, 5), (-1, 8), (1, 5)]
+            if args.long_scroll:
+                sequence = [(-1, 46), (1, 12), (-1, 36), (1, 16)]
+            for direction, steps in sequence:
+                for step in range(steps):
+                    assert win32gui.GetForegroundWindow() == window.handle
+                    start = time.perf_counter()
+                    wheel(direction * 120)
+                    changes = []
+                    while time.perf_counter() - start < (.18, .22, .16, .24)[step % 4]:
+                        pixels = sample()
+                        now = time.perf_counter()
+                        frames += 1
+                        if pixels != previous:
+                            changes.append(1000 * (now - start))
+                            previous = pixels
+                            # Only meaningful on the synthetic colored-panel fixture.
+                            if not any(abs(pixels[j] - pixels[j + 2]) > 15 or
+                                       abs(pixels[j] - pixels[j + 1]) > 15
+                                       for j in range(0, len(pixels), size[0] * 4)):
+                                blanks += 1
+                        time.sleep(.002)
+                    if changes:
+                        first.append(changes[0])
+                        intervals.extend(b - a for a, b in zip(changes, changes[1:]))
+                    counts.append(len(changes))
+                time.sleep(.4)
+            assert first, "No visible scrolling"
+            print(json.dumps({"first_change_ms": first, "changes_per_notch": counts,
+                              "median_interval_ms": statistics.median(intervals) if intervals else None,
+                              "longest_interval_ms": max(intervals, default=None),
+                              "achromatic_changes": blanks, "samples": frames,
+                              "cpu_seconds": cpu_seconds(process) - cpu, "memory_mib": measure(process),
+                              "page": page_number(window)}), flush=True)
+        finally:
+            capture.SelectObject(old)
+            win32gui.DeleteObject(bitmap.GetHandle())
+            capture.DeleteDC()
+            win32gui.ReleaseDC(0, dc)
+
+
+def slide_turns(args):
+    """Compare the central slide region to a settled reference on every turn."""
+    with launch(args.exe, args.pdf, args.theme, options={"default_mode": "single"}) as (window, process):
+        handle = window.handle
+        wait_for("first slide", lambda: rendered_paper(window, 1))
+        x, y = viewport_center(handle)
+        box = (x - 300, y - 125, x + 300, y + 125)
+        def capture():
+            if win32gui.GetForegroundWindow() != handle:
+                raise AssertionError("TinyPDF lost focus")
+            return hashlib.sha256(ImageGrab.grab(box, all_screens=True).convert("RGB").tobytes()).digest()
+
+        samples = []
+        time.sleep(1)
+        reference = capture()
+        started_cpu = cpu_seconds(process)
+        for index in range(args.turns):
+            prior = capture()
+            start = time.perf_counter()
+            keyboard.send_keys("{RIGHT}", pause=0)
+            frames = []
+            while time.perf_counter() - start < 0.75:
+                frame = capture()
+                frames.append(((time.perf_counter() - start) * 1000, frame))
+                time.sleep(.01)
+            assert page_number(window) == str(index + 2), "Slide did not advance"
+            final = capture()
+            assert final != prior, "Use slides with distinct central content"
+            samples.append(next((ms for ms, pixels in frames if pixels == final), None))
+        keyboard.send_keys("{HOME}")
+        wait_for("pixel-identical return", lambda: capture() == reference)
+        assert all(t is not None for t in samples), "Slide did not settle within sampling period"
+        print(json.dumps({"settled_ms": samples, "cpu_seconds": cpu_seconds(process) - started_cpu,
+                          "memory_mib": measure(process)}), flush=True)
+
+
 def run(args):
     with launch(args.exe, [], args.theme) as (_, process):
         time.sleep(1)
@@ -332,8 +444,17 @@ if __name__ == "__main__":
     parser.add_argument("--theme", choices=("light", "dark"), default="light")
     parser.add_argument("--screenshot", type=Path)
     parser.add_argument("--recovery-only", action="store_true")
+    parser.add_argument("--turns", type=int, choices=range(1, 101), help="Measure sequential slide turns")
+    parser.add_argument("--zoom-percent", type=int, choices=range(10, 801),
+                        help="Initial reader zoom for the paced scroll test (default fit width)")
+    parser.add_argument("--long-scroll", action="store_true", help="Cover multiple page heights at high zoom")
+    parser.add_argument("--reading-scroll", action="store_true", help="Measure paced continuous scrolling")
     args = parser.parse_args()
-    if args.recovery_only:
+    if args.reading_scroll:
+        reading_scroll(args)
+    elif args.turns:
+        slide_turns(args)
+    elif args.recovery_only:
         check_recovery(args.exe, args.pdf[0])
     else:
         run(args)

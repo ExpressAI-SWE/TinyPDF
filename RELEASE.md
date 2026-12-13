@@ -1,4 +1,15 @@
-# TinyPDF v1 preview for Windows x64
+# TinyPDF 1.0.0 for Windows x64
+
+Version 1.0.0 adds continuous wheel smoothing, coherent viewport updates,
+predictive rendering, PDF text editing, page rotation and extraction, and
+lossless compression to a new file. The Windows editor DLL is included.
+For reduced motion choose Off or System in Settings. Compression may not
+reduce an already optimized file. The reader has not been validated on a
+physical school smartboard. See BENCHMARKS.md for measured limits.
+
+The Windows checks workflow publishes stable version tags after the audit,
+tests, installer checks and checksum verification succeed. The public files
+are the setup executable, MSI, portable ZIP and SHA-256 checksums.
 
 ## Publishing a beta
 
