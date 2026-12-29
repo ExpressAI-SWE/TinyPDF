@@ -768,6 +768,9 @@ mod tests {
 #[cfg(target_os = "macos")]
 pub fn finder_open(path: PathBuf) {
     if is_pdf(&path) {
+        if std::env::var_os("TINYPDF_SMOKE").is_some() {
+            eprintln!("Finder delivered a PDF");
+        }
         let _ = slint::invoke_from_event_loop(move || {
             with_ui(|app, ui| app.open(ui, vec![path]));
         });

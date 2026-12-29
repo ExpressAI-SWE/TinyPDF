@@ -10,13 +10,13 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [macos-26, windows-2025]
+        os: [macos-latest, windows-2025]
     runs-on: ${{ matrix.os }}
     env:
       MACOSX_DEPLOYMENT_TARGET: '13.0'
       CARGO_INCREMENTAL: '0'
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
       - if: runner.os == 'macOS'
         run: test "$(uname -m)" = arm64
       - run: rustup toolchain install stable --profile minimal --component rustfmt,clippy
@@ -24,6 +24,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           cache-on-failure: true
+          key: desktop-release
       - run: cargo fmt --check
       - name: Test AppKit page ranges and speech
         timeout-minutes: 3
@@ -47,8 +48,8 @@ jobs:
         shell: pwsh
         run: |
           Expand-Archive dist/TinyPDF-win-x64.zip dist/check
-          $report = & ./dist/check/TinyPDF-win-x64/tinypdf.exe --benchmark dist/fixture.pdf
-          if ($LASTEXITCODE -or ($report | ConvertFrom-Json).pages -ne 501) { throw 'Packaged PDF benchmark failed' }
+          $process = Start-Process -FilePath ./dist/check/TinyPDF-win-x64/tinypdf.exe -WindowStyle Hidden -Wait -PassThru -ArgumentList '--benchmark','dist/fixture.pdf' -RedirectStandardOutput dist/report.json
+          if ($process.ExitCode -ne 0 -or (Get-Content -Raw dist/report.json | ConvertFrom-Json).pages -ne 501) { throw 'Packaged PDF benchmark failed' }
       - name: Build and test disk image
         if: runner.os == 'macOS'
         id: dmg
@@ -61,7 +62,7 @@ jobs:
         run: bash scripts/macos-release.sh
       - if: steps.native.outcome == 'failure'
         run: exit 1
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v6
         if: runner.os == 'macOS'
         with:
           name: TinyPDF-mac-arm64

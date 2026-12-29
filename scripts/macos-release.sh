@@ -70,6 +70,7 @@ codesign --verify --deep --strict "$app"
 test "$(plutil -extract pages raw report.json)" = 501
 cp fixture.pdf "Second file.pdf"
 log="$RUNNER_TEMP/launch.log"
+touch "$log"
 # Start via Launch Services with a cold Finder open, then reuse the same process.
 open -n -a "$app" --env TINYPDF_SMOKE=1 --stderr "$log" "$PWD/fixture.pdf"
 for i in {1..60}; do
@@ -78,7 +79,7 @@ for i in {1..60}; do
 done
 pid=$(awk -F'[= ]' '/^tile_ready=/{print $2; exit}' "$log")
 [[ "$pid" =~ ^[0-9]+$ ]] || { cat "$log"; exit 1; }
-ps -p "$pid" -o command= | grep -F "$bin"
+ps -p "$pid" -o command= | grep -F "TinyPDF.app/Contents/MacOS/tinypdf"
 wait_tiles() {
     for i in {1..60}; do
         kill -0 "$pid" || { cat "$log"; exit 1; }

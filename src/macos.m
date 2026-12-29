@@ -6,25 +6,30 @@ extern void tp_open(const char *);
 extern void tp_line(void *, const char *, double, double, double, double);
 extern const uint8_t *tp_page(void *, uint32_t, uint32_t *, uint32_t *);
 
-// Keep winit's delegate. Launch Services delivers both initial and subsequent opens here.
-@interface TPEvents : NSObject
-@end
-@implementation TPEvents
-- (void)open:(NSAppleEventDescriptor *)event reply:(NSAppleEventDescriptor *)reply {
-    NSAppleEventDescriptor *files = [event paramDescriptorForKeyword:keyDirectObject];
-    for (NSInteger i = 1; i <= files.numberOfItems; ++i) {
-        NSURL *url = [[files descriptorAtIndex:i] coerceToDescriptorType:typeFileURL].fileURLValue;
+#import <objc/runtime.h>
+
+// Keep winit's lifecycle and event loop delegate. Add only the optional document
+// callback it lacks, before AppKit processes the first Launch Services event.
+static void openDocuments(id delegate, SEL selector, NSApplication *app, NSArray<NSURL *> *urls) {
+    for (NSURL *url in urls) {
         if (url.isFileURL) tp_open(url.path.UTF8String);
     }
-    [NSApp.mainWindow makeKeyAndOrderFront:nil];
+    [app.mainWindow makeKeyAndOrderFront:nil];
 }
-@end
 
 void tp_install(void) {
-    static TPEvents *handler;
-    handler = [TPEvents new];
-    [[NSAppleEventManager sharedAppleEventManager] setEventHandler:handler
-        andSelector:@selector(open:reply:) forEventClass:kCoreEventClass andEventID:kAEOpenDocuments];
+    id<NSApplicationDelegate> delegate = NSApp.delegate;
+    SEL selector = @selector(application:openURLs:);
+    if (delegate && ![delegate respondsToSelector:selector]) {
+        struct objc_method_description method = protocol_getMethodDescription(
+            @protocol(NSApplicationDelegate), selector, NO, YES);
+        if (class_addMethod(object_getClass(delegate), selector, (IMP)openDocuments,
+                            method.types ?: "v@:@@")) {
+            // Refresh AppKit's cached optional delegate selectors.
+            NSApp.delegate = nil;
+            NSApp.delegate = delegate;
+        }
+    }
 }
 
 bool tp_speak(const char *text) {
