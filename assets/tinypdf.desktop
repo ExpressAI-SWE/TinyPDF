@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=TinyPDF
+Exec=tinypdf %F
+Icon=tinypdf
+Terminal=false
+Categories=Office;Viewer;
+MimeType=application/pdf;
+StartupWMClass=tinypdf

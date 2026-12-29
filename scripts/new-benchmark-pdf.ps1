@@ -24,7 +24,7 @@ for ($page = 1; $page -le $Pages; $page++) {
     $contents = $page * 2 + 3
     Add-PdfObject "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 3 0 R >> >> /Contents $contents 0 R >>"
     $lines = "BT /F1 22 Tf 72 720 Td (TinyPDF benchmark fixture, page $page of $Pages) Tj ET`n"
-    $lines += "BT /F1 11 Tf 72 690 Td (Search target: native document reader) Tj ET`n"
+    $lines += "BT /F1 11 Tf 72 690 Td (Search target: native document reader survey) Tj ET`n"
     Add-PdfObject "<< /Length $($lines.Length) >>`nstream`n${lines}endstream"
 }
 $xref = $pdf.Length

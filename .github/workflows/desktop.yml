@@ -1,7 +1,7 @@
 name: Desktop
 on:
   push:
-    branches: [feat/macos-port]
+    branches: [feat/macos-port, feat/linux-x86_64]
   workflow_dispatch:
 permissions:
   contents: read
@@ -71,3 +71,36 @@ jobs:
             dist/*.dmg
             dist/*.sha256
             dist/report.json
+  linux:
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v6
+      - run: sudo apt-get update && sudo apt-get install -y build-essential pkg-config libfontconfig1-dev libxkbcommon-x11-0 libwayland-client0 libx11-xcb1 desktop-file-utils binutils curl tesseract-ocr tesseract-ocr-eng qpdf
+      - run: rustup toolchain install stable --profile minimal --component rustfmt,clippy && rustup default stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          cache-on-failure: true
+      - run: cargo fmt --check
+      - run: cargo clippy --locked --all-targets
+      - run: cargo test --locked
+      - run: cargo build --locked --release
+      - run: bash scripts/package-linux.sh
+      - shell: pwsh
+        run: ./scripts/new-benchmark-pdf.ps1 -Output dist/fixture.pdf
+      - run: bash scripts/check-linux.sh
+      - uses: actions/upload-artifact@v6
+        with:
+          name: TinyPDF-linux-x64
+          path: dist/
+  compatibility:
+    needs: linux
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/download-artifact@v6
+        with:
+          name: TinyPDF-linux-x64
+          path: dist
+      - run: sudo apt-get update && sudo apt-get install -y ./dist/TinyPDF-linux-x64.deb
+      - run: bash scripts/check-linux.sh && tinypdf --benchmark dist/fixture.pdf
+      - run: sudo apt-get remove -y tinypdf && test ! -e /usr/bin/tinypdf
