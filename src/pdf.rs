@@ -368,6 +368,8 @@ pdfium_bindings! {
     action_dest: unsafe extern "system" fn(Raw, Raw) -> Raw = b"FPDFAction_GetDest\0";
     dest_index: unsafe extern "system" fn(Raw, Raw) -> c_int = b"FPDFDest_GetDestPageIndex\0";
     metadata: unsafe extern "system" fn(Raw, *const c_char, Raw, c_ulong) -> c_ulong = b"FPDF_GetMetaText\0";
+    #[cfg(target_os="linux")]
+    security_revision: unsafe extern "system" fn(Raw) -> c_int = b"FPDF_GetSecurityHandlerRevision\0";
     permissions: unsafe extern "system" fn(Raw) -> c_ulong = b"FPDF_GetDocPermissions\0";
     save: unsafe extern "system" fn(Raw, *mut FileWriter, c_ulong) -> c_int = b"FPDF_SaveAsCopy\0";
     create_annotation: unsafe extern "system" fn(Raw, c_int) -> Raw = b"FPDFPage_CreateAnnot\0";
@@ -1325,6 +1327,11 @@ impl Document<'_> {
         Ok(writer)
     }
     #[cfg(target_os = "linux")]
+    pub fn needs_print_raster(&self) -> bool {
+        !self.can_print_high_quality()
+            || unsafe { (self.api.security_revision)(self.native.borrow().handle.raw) >= 0 }
+    }
+    #[cfg(target_os = "linux")]
     pub fn print_source(&self) -> Result<File, PdfError> {
         self.verify_source()?;
         if !self.annotated.get() {
@@ -2076,6 +2083,11 @@ mod tests {
         assert_ne!(pdf.native.borrow().handle.raw, original);
         assert_eq!(pdf.page_count(), 2);
         assert_eq!(pdf.page_size(0).unwrap(), (200.0, 120.0));
+        #[cfg(target_os = "linux")]
+        if env::var_os("TINYPDF_TEST_OCR").is_some() {
+            let text = crate::worker::recognize(&pdf, 0, 0, None).unwrap();
+            assert!(text.to_lowercase().contains("reader"), "{text}");
+        }
         #[cfg(target_os = "macos")]
         {
             let mut image = vec![0; 1000 * 600 * 4];

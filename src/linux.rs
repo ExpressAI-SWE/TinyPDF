@@ -153,7 +153,7 @@ impl PrintJob {
 
     fn submit(&self, mut file: File, title: &str, rotation: u8) -> Result<(), String> {
         file.rewind().map_err(|e| e.to_string())?;
-        if rotation % 4 != 0 {
+        if !rotation.is_multiple_of(4) {
             let mut rotated = tempfile::tempfile().map_err(|e| e.to_string())?;
             checked(
                 Command::new("qpdf")
@@ -186,14 +186,74 @@ impl PrintJob {
         Ok(())
     }
 
+    // CUPS cannot open a password-protected original. Emit only the requested
+    // pages as DSC PostScript, with the same restricted DPI as the macOS path.
+    fn raster(&self, doc: &Document<'_>, rotation: u8) -> Result<File, Box<dyn std::error::Error>> {
+        let mut out = std::io::BufWriter::new(tempfile::tempfile()?);
+        writeln!(out, "%!PS-Adobe-3.0\n%%Pages: (atend)\n%%EndComments")?;
+        let mut count = 0;
+        for page in 0..doc.page_count() {
+            if !self.range.is_empty()
+                && !self.range.split(',').any(|part| {
+                    let (a, b) = part.split_once('-').unwrap_or((part, part));
+                    a.parse::<u32>().is_ok_and(|a| a <= page + 1)
+                        && b.parse::<u32>().is_ok_and(|b| page < b)
+                })
+            {
+                continue;
+            }
+            let (mut w, mut h) = doc.page_size(page)?;
+            if rotation % 2 == 1 {
+                std::mem::swap(&mut w, &mut h);
+            }
+            let dpi = if doc.can_print_high_quality() {
+                300.0
+            } else {
+                150.0
+            };
+            let scale = (4200.0 / w.max(h)).min(dpi / 72.);
+            let cols = (w * scale).round().max(1.) as u32;
+            let rows = (h * scale).round().max(1.) as u32;
+            let mut pixels = vec![0; (cols * rows * 4) as usize];
+            doc.render_rgba(page, cols, rows, rotation, &mut pixels, || false)?;
+            count += 1;
+            writeln!(
+                out,
+                "%%Page: {} {count}\n<< /PageSize [{w} {h}] >> setpagedevice\n{w} {h} scale",
+                page + 1
+            )?;
+            writeln!(
+                out,
+                "{cols} {rows} 8 [{cols} 0 0 -{rows} 0 {rows}] currentfile /ASCIIHexDecode filter false 3 colorimage"
+            )?;
+            const HEX: &[u8] = b"0123456789abcdef";
+            for (index, pixel) in pixels.chunks_exact(4).enumerate() {
+                for &c in &pixel[..3] {
+                    out.write_all(&[HEX[(c >> 4) as usize], HEX[(c & 15) as usize]])?;
+                }
+                if index % 32 == 31 {
+                    writeln!(out)?;
+                }
+            }
+            writeln!(out, ">\nshowpage")?;
+        }
+        writeln!(out, "%%Trailer\n%%Pages: {count}\n%%EOF")?;
+        Ok(out.into_inner()?)
+    }
+
     pub fn print(self, doc: &Document<'_>, title: &str, rotation: u8) -> Result<(), String> {
         if !doc.can_print() {
             return Err("This PDF does not allow printing.".into());
         }
-        if !doc.can_print_high_quality() {
-            return Err(
-                "This PDF restricts high-quality printing. Cannot submit a vector copy.".into(),
-            );
+        if doc.needs_print_raster() {
+            let file = self
+                .raster(doc, rotation)
+                .map_err(|e| format!("Preparing print pages: {e}"))?;
+            return Self {
+                range: String::new(),
+                ..self
+            }
+            .submit(file, title, 0);
         }
         self.submit(
             doc.print_source().map_err(|e| e.to_string())?,
@@ -210,5 +270,57 @@ fn page_ranges() {
     }
     for range in ["0", "1-5", "3-1", "1,", "-1", "2;lp"] {
         assert!(!valid_range(range, 4));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{fs, os::unix::fs::PermissionsExt};
+
+    #[test]
+    fn local_services() {
+        // Only the child test process sees the substitute executables.
+        if std::env::var_os("TINYPDF_SERVICE_CHILD").is_none() {
+            let temp = tempfile::tempdir().unwrap();
+            for (name, script) in [
+                ("lpstat", "echo 'Office accepting requests'"),
+                ("zenity", "echo 'Office|1-2|Landscape'"),
+                ("lp", "printf '%s\\n' \"$@\" > options; cat > job.pdf"),
+                ("espeak-ng", "cat > speech; exec sleep 30"),
+            ] {
+                let file = temp.path().join(name);
+                fs::write(&file, format!("#!/bin/sh\n{script}\n")).unwrap();
+                fs::set_permissions(file, fs::Permissions::from_mode(0o700)).unwrap();
+            }
+            let child = Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "linux::tests::local_services"])
+                .env("TINYPDF_SERVICE_CHILD", "1")
+                .env("PATH", format!("{}:/usr/bin:/bin", temp.path().display()))
+                .current_dir(temp.path())
+                .status()
+                .unwrap();
+            assert!(child.success());
+            return;
+        }
+        let job = PrintJob::choose(None, 3, 0).unwrap().unwrap();
+        let title = "notes $(touch unexpected)";
+        let mut input = tempfile::tempfile().unwrap();
+        input.write_all(b"%PDF-1.7").unwrap();
+        job.submit(input, title, 0).unwrap();
+        assert_eq!(fs::read("job.pdf").unwrap(), b"%PDF-1.7");
+        assert_eq!(
+            fs::read_to_string("options").unwrap(),
+            format!(
+                "-d\nOffice\n-t\n{title}\n-o\nfit-to-page\n-P\n1-2\n-o\norientation-requested=4\n"
+            )
+        );
+        let voice = Speech::new().unwrap();
+        voice.speak(title).unwrap();
+        let pid = voice.0.borrow().as_ref().unwrap().id();
+        voice.speak("").unwrap();
+        assert!(!std::path::Path::new(&format!("/proc/{pid}")).exists());
+        assert_eq!(fs::read_to_string("speech").unwrap(), title);
+        assert!(!std::path::Path::new("unexpected").exists());
     }
 }

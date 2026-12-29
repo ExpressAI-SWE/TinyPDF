@@ -72,6 +72,8 @@ jobs:
             dist/*.sha256
             dist/report.json
   linux:
+    env:
+      TINYPDF_TEST_OCR: "1"
     runs-on: ubuntu-22.04
     steps:
       - uses: actions/checkout@v6
@@ -101,6 +103,17 @@ jobs:
         with:
           name: TinyPDF-linux-x64
           path: dist
-      - run: sudo apt-get update && sudo apt-get install -y ./dist/TinyPDF-linux-x64.deb
+      - run: sudo apt-get update && sudo apt-get install -y weston ./dist/TinyPDF-linux-x64.deb
       - run: bash scripts/check-linux.sh && tinypdf --benchmark dist/fixture.pdf
+      - name: Check Wayland rendering without X11
+        run: |
+          export XDG_RUNTIME_DIR=$(mktemp -d) WAYLAND_DISPLAY=tinypdf-test
+          unset DISPLAY
+          weston --backend=headless-backend.so --socket="$WAYLAND_DISPLAY" >weston.log 2>&1 &
+          compositor=$!
+          trap 'kill "$compositor" || true' EXIT
+          for i in {1..50}; do test -S "$XDG_RUNTIME_DIR/$WAYLAND_DISPLAY" && break; sleep .2; done
+          timeout 15 tinypdf --timing dist/fixture.pdf 2>reader.log || test $? = 124
+          cat reader.log
+          grep -q first_tile_ms reader.log
       - run: sudo apt-get remove -y tinypdf && test ! -e /usr/bin/tinypdf

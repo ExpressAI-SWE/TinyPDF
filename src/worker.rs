@@ -787,7 +787,7 @@ fn bounds(parts: &[Rect]) -> Option<Rect> {
     }))
 }
 #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
-fn recognize(
+pub(crate) fn recognize(
     document: &Document<'_>,
     page: u32,
     rotation: u8,
