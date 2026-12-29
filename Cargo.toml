@@ -17,6 +17,9 @@ raw-window-handle = "=0.6.2"
 windows = { version = "=0.62.2", features = ["Graphics_Imaging", "Media_Ocr", "Storage_Streams", "Win32_System_WinRT", "Win32_System_Com", "Win32_Media_Speech"] }
 windows-sys = { version = "=0.61.2", features = ["Win32_Foundation", "Win32_Graphics_Gdi", "Win32_Graphics_Dwm", "Win32_Storage_Xps", "Win32_System_Memory", "Win32_UI_Controls_Dialogs", "Win32_UI_WindowsAndMessaging", "Win32_Storage_FileSystem"] }
 
+[target.'cfg(target_os = "linux")'.dependencies]
+tempfile = "=3.27.0"
+
 [build-dependencies]
 slint-build = "=1.19.0"
 

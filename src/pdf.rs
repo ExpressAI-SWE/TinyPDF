@@ -453,7 +453,7 @@ impl Pdfium {
                 directory.join("../lib/tinypdf").join(name),
             ]);
         }
-        #[cfg(all(test, any(windows, target_os = "macos")))]
+        #[cfg(all(test, any(windows, target_os = "macos", target_os = "linux")))]
         candidates.push(PathBuf::from(env!("OUT_DIR")).join(name));
         let path = candidates.into_iter().find(|candidate| candidate.is_file())
             .ok_or_else(|| PdfError::Library(format!(
@@ -1298,6 +1298,41 @@ impl Document<'_> {
         .collect()
     }
 
+    fn write_copy(&self, file: File) -> Result<SaveWriter, PdfError> {
+        let mut writer = SaveWriter {
+            api: FileWriter {
+                version: 1,
+                write: write_file,
+            },
+            file: BufWriter::new(file),
+            error: None,
+        };
+        // The synchronous writer streams a complete copy without discarding encryption.
+        let saved = unsafe {
+            (self.api.save)(
+                self.native.borrow().handle.raw,
+                (&raw mut writer).cast(),
+                SAVE_FULL_COPY,
+            )
+        };
+        if let Some(error) = writer.error.take() {
+            return Err(error.into());
+        }
+        if saved == 0 {
+            return Err(PdfError::Pdf("PDFium could not save this document."));
+        }
+        writer.file.flush()?;
+        Ok(writer)
+    }
+    #[cfg(target_os = "linux")]
+    pub fn print_source(&self) -> Result<File, PdfError> {
+        self.verify_source()?;
+        if !self.annotated.get() {
+            return Ok(self.source.file.try_clone()?);
+        }
+        let writer = self.write_copy(tempfile::tempfile()?)?;
+        Ok(writer.file.get_ref().try_clone()?)
+    }
     pub fn save_as(&self, path: &Path) -> Result<(), PdfError> {
         let requested = std::path::absolute(path)?;
         let path = resolve_destination(&requested)?;
@@ -1333,29 +1368,7 @@ impl Document<'_> {
             }
         };
         let result = (|| {
-            let mut writer = SaveWriter {
-                api: FileWriter {
-                    version: 1,
-                    write: write_file,
-                },
-                file: BufWriter::new(file),
-                error: None,
-            };
-            // The synchronous writer streams a complete copy without discarding encryption.
-            let saved = unsafe {
-                (self.api.save)(
-                    self.native.borrow().handle.raw,
-                    (&raw mut writer).cast(),
-                    SAVE_FULL_COPY,
-                )
-            };
-            if let Some(error) = writer.error.take() {
-                return Err(error.into());
-            }
-            if saved == 0 {
-                return Err(PdfError::Pdf("PDFium could not save this document."));
-            }
-            writer.file.flush()?;
+            let writer = self.write_copy(file)?;
             if let Ok(metadata) = path.metadata() {
                 writer
                     .file
@@ -2036,7 +2049,7 @@ mod tests {
 
     #[test]
     #[cfg_attr(
-        not(any(windows, target_os = "macos")),
+        not(any(windows, target_os = "macos", target_os = "linux")),
         ignore = "requires bundled PDFium or PDFIUM_LIBRARY_PATH"
     )]
     fn pdfium_renders_selects_searches_and_reopens_embedded_annotations() {

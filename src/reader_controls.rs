@@ -252,7 +252,7 @@ impl App {
             "toggle-theme" => {
                 self.settings.dark = !self.settings.dark;
                 ui.set_dark_mode(self.settings.dark);
-                #[cfg(any(windows, target_os = "macos"))]
+                #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
                 crate::platform::set_caption_theme(ui.window(), self.settings.dark);
                 self.save_later();
                 return;
@@ -287,7 +287,7 @@ impl App {
                 self.save_later();
                 return;
             }
-            #[cfg(any(windows, target_os = "macos"))]
+            #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
             "stop-reading" => {
                 self.worker.send(Command::StopSpeech);
                 ui.set_status_text("".into());
@@ -405,7 +405,7 @@ impl App {
             "find-next" => self.find_match(ui, false),
             "find-previous" => self.find_match(ui, true),
             "page-text" => self.worker.send(Command::PageText(id, page)),
-            #[cfg(any(windows, target_os = "macos"))]
+            #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
             "read-aloud" => self.worker.send(Command::Speak(id, page)),
             "recognize-page" => {
                 ui.set_status_text("Recognizing page text…".into());
@@ -420,7 +420,7 @@ impl App {
             "metadata" => self.worker.send(Command::Metadata(id)),
             "undo" | "redo" => self.send_edit(id, Command::Undo(id, command == "redo")),
             "save" | "save-as" => self.save_document(ui, index, command == "save-as"),
-            #[cfg(any(windows, target_os = "macos"))]
+            #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
             "print" => {
                 let tab = &self.tabs[index];
                 match crate::platform::PrintJob::choose(None, count as u32, page as u32) {

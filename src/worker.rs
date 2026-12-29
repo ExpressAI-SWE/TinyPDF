@@ -55,14 +55,14 @@ pub enum Command {
     Gesture(TabId, usize, u8, Gesture),
     Copy(TabId),
     PageText(TabId, usize),
-    #[cfg(any(windows, target_os = "macos"))]
+    #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
     Speak(TabId, usize),
-    #[cfg(any(windows, target_os = "macos"))]
+    #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
     StopSpeech,
     Recognize(TabId, usize, u8, Option<(Point, Point)>),
     Undo(TabId, bool),
     Save(TabId, PathBuf),
-    #[cfg(any(windows, target_os = "macos"))]
+    #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
     Print(TabId, crate::platform::PrintJob, String, u8),
     Stop,
 }
@@ -134,7 +134,7 @@ impl Worker {
                 let mut documents: HashMap<TabId, OpenDocument<'_>> = HashMap::new();
                 let mut active = 0;
                 let mut inactive_to_trim = None;
-                #[cfg(any(windows, target_os = "macos"))]
+                #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
                 let mut speech = None;
                 let mut generation = 0;
                 let mut rasters = VecDeque::new();
@@ -159,7 +159,7 @@ impl Worker {
                         if matches!(command, Command::Stop) {
                             return;
                         }
-                        #[cfg(any(windows, target_os = "macos"))]
+                        #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
                         match command {
                             Command::Speak(tab, page) => {
                                 if let Some(document) = documents.get(&tab) {
@@ -405,9 +405,9 @@ fn process<'a>(
         | Command::Recognize(id, ..)
         | Command::Undo(id, ..)
         | Command::Save(id, ..) => *id,
-        #[cfg(any(windows, target_os = "macos"))]
+        #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
         Command::Print(id, ..) => *id,
-        #[cfg(any(windows, target_os = "macos"))]
+        #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
         Command::Speak(..) | Command::StopSpeech => return,
         Command::Stop => return,
     };
@@ -505,7 +505,7 @@ fn process<'a>(
             }
             Ok(())
         }
-        #[cfg(any(windows, target_os = "macos"))]
+        #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
         Command::Print(_, job, title, rotation) => {
             let message = match job.print(&tab.document, &title, rotation) {
                 Ok(()) => "Sent to printer.".into(),
@@ -786,7 +786,7 @@ fn bounds(parts: &[Rect]) -> Option<Rect> {
         bottom: bounds.bottom.min(rect.bottom),
     }))
 }
-#[cfg(any(windows, target_os = "macos"))]
+#[cfg(any(windows, target_os = "macos", target_os = "linux"))]
 fn recognize(
     document: &Document<'_>,
     page: u32,
@@ -817,7 +817,7 @@ fn recognize(
         }
         #[cfg(windows)]
         let cap = OcrEngine::MaxImageDimension()?.min(2400) as f32;
-        #[cfg(target_os = "macos")]
+        #[cfg(not(windows))]
         let cap = 2400.;
         let scale = cap / width.max(height);
         let full_width = (width * scale).round().max(1.) as u32;
@@ -846,6 +846,10 @@ fn recognize(
         #[cfg(target_os = "macos")]
         {
             crate::macos::recognize(&rgba, width, height)
+        }
+        #[cfg(target_os = "linux")]
+        {
+            crate::linux::recognize(&rgba, width, height)
         }
         #[cfg(windows)]
         {
@@ -877,7 +881,7 @@ fn recognize(
     result.map_err(|error| error.to_string())
 }
 
-#[cfg(not(any(windows, target_os = "macos")))]
+#[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
 fn recognize(_: &Document<'_>, _: u32, _: u8, _: Option<(Point, Point)>) -> Result<String, String> {
     Err("Image text extraction is available on Windows.".into())
 }
@@ -925,9 +929,11 @@ impl Drop for Speech {
     }
 }
 
+#[cfg(target_os = "linux")]
+use crate::linux::Speech;
 #[cfg(target_os = "macos")]
 use crate::macos::Speech;
-#[cfg(any(windows, target_os = "macos"))]
+#[cfg(any(windows, target_os = "macos", target_os = "linux"))]
 fn speak(voice: &mut Option<Speech>, text: &str) -> Result<(), String> {
     if text.trim().is_empty() {
         return Err("No selectable text was found. Use OCR for scanned pages.".into());

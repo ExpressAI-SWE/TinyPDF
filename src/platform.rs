@@ -351,6 +351,8 @@ mod printing {
     }
 }
 
+#[cfg(target_os = "linux")]
+pub fn set_caption_theme(_: &slint::Window, _: bool) {}
 #[cfg(target_os = "macos")]
 pub fn set_caption_theme(_: &slint::Window, dark: bool) {
     unsafe extern "C" {
@@ -358,3 +360,6 @@ pub fn set_caption_theme(_: &slint::Window, dark: bool) {
     }
     unsafe { tp_theme(dark) }
 }
+
+#[cfg(target_os = "linux")]
+pub use crate::linux::PrintJob;

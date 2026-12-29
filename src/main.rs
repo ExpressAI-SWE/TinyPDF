@@ -85,3 +85,6 @@ fn benchmark(path: &Path) -> Result<(), Box<dyn std::error::Error>> {
     );
     Ok(())
 }
+
+#[cfg(target_os = "linux")]
+mod linux;
