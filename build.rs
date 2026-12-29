@@ -1,13 +1,11 @@
 fn main() {
+    stage_pdfium();
     #[cfg(windows)]
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows") {
-        stage_pdfium();
         embed_windows_icon();
     }
     #[cfg(target_os = "macos")]
-    stage_pdfium();
-    #[cfg(target_os = "macos")]
-    {
+    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("macos") {
         println!("cargo:rerun-if-changed=src/macos.m");
         let obj = std::path::PathBuf::from(std::env::var_os("OUT_DIR").unwrap()).join("macos.o");
         assert!(
@@ -36,16 +34,17 @@ fn main() {
     .expect("compile TinyPDF UI");
 }
 
-#[cfg(any(windows, target_os = "macos"))]
 fn stage_pdfium() {
     use std::{env, fs, path::PathBuf, process::Command};
 
-    let platform = match env::var("CARGO_CFG_TARGET_ARCH").as_deref() {
-        Ok("aarch64") if cfg!(target_os = "macos") => "mac-arm64",
-        Ok("x86_64") if cfg!(target_os = "macos") => "mac-x64",
-        Ok("x86_64") => "win-x64",
-        Ok("aarch64") => "win-arm64",
-        _ => panic!("TinyPDF supports Windows x64 and ARM64."),
+    let (platform, name) = match env::var("TARGET").unwrap().as_str() {
+        "x86_64-unknown-linux-gnu" => ("linux-x64", "libpdfium.so"),
+        "aarch64-unknown-linux-gnu" => ("linux-arm64", "libpdfium.so"),
+        "x86_64-apple-darwin" => ("mac-x64", "libpdfium.dylib"),
+        "aarch64-apple-darwin" => ("mac-arm64", "libpdfium.dylib"),
+        "x86_64-pc-windows-msvc" => ("win-x64", "pdfium.dll"),
+        "aarch64-pc-windows-msvc" => ("win-arm64", "pdfium.dll"),
+        _ => return,
     };
     let root = PathBuf::from(env::var_os("CARGO_MANIFEST_DIR").unwrap());
     let script = root.join("scripts/prepare-pdfium.ps1");
@@ -61,11 +60,6 @@ fn stage_pdfium() {
         .find(|dir| dir.ends_with("build"))
         .and_then(std::path::Path::parent)
         .expect("Cargo profile directory");
-    let name = if cfg!(windows) {
-        "pdfium.dll"
-    } else {
-        "libpdfium.dylib"
-    };
     let runtime = profile.join(name);
     let test_runtime = profile.join("deps").join(name);
     let local_runtime = out.join(name);
@@ -74,17 +68,30 @@ fn stage_pdfium() {
         println!("cargo:rerun-if-changed={}", path.display());
     }
 
-    let mut prepare = Command::new("pwsh");
-    prepare
-        .args(["-NoProfile", "-NonInteractive", "-File"])
-        .arg(script)
-        .args(["-Platform", platform]);
-    if supplied.is_some() {
-        prepare.arg("-Archive").arg(archive);
-    }
-    let output = prepare
-        .output()
-        .expect("PowerShell 7 (pwsh) is required to prepare the PDFium runtime");
+    let mut prepare = if cfg!(target_os = "linux") && platform.starts_with("linux") {
+        println!("cargo:rerun-if-changed=scripts/pdfium-linux.sh");
+        let mut command = Command::new("bash");
+        command
+            .arg(root.join("scripts/pdfium-linux.sh"))
+            .arg(platform)
+            .arg(&archive)
+            .arg(&out);
+        if supplied.is_some() {
+            command.arg("offline");
+        }
+        command
+    } else {
+        let mut prepare = Command::new("pwsh");
+        prepare
+            .args(["-NoProfile", "-NonInteractive", "-File"])
+            .arg(script)
+            .args(["-Platform", platform]);
+        if supplied.is_some() {
+            prepare.arg("-Archive").arg(archive);
+        }
+        prepare
+    };
+    let output = prepare.output().expect("launch PDFium preparation script");
     assert!(
         output.status.success(),
         "Could not prepare PDFium: {}",
