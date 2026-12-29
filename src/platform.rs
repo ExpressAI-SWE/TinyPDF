@@ -350,3 +350,11 @@ mod printing {
         }
     }
 }
+
+#[cfg(target_os = "macos")]
+pub fn set_caption_theme(_: &slint::Window, dark: bool) {
+    unsafe extern "C" {
+        fn tp_theme(dark: bool);
+    }
+    unsafe { tp_theme(dark) }
+}

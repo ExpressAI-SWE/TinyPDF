@@ -86,6 +86,7 @@ fn stage_pdfium() {
         String::from_utf8_lossy(&output.stderr)
     );
     let source = PathBuf::from(String::from_utf8_lossy(&output.stdout).trim());
+    println!("cargo:rustc-env=TINYPDF_TEST_LIBRARY={}", source.display());
     let bytes = fs::read(&source).expect("read prepared PDFium runtime");
     for path in [runtime, test_runtime] {
         if fs::read(&path)

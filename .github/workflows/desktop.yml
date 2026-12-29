@@ -28,5 +28,35 @@ jobs:
       - run: cargo test --locked
       - run: cargo clippy --locked --all-targets
       - run: cargo build --locked --release
-      - shell: pwsh
-        run: ./scripts/package.ps1 -Binary (Get-Item $(if ($IsWindows) { "target/release/tinypdf.exe" } else { "target/release/tinypdf" })).FullName
+      - name: Package native application
+        shell: pwsh
+        run: |
+          $name = if ($IsWindows) { 'tinypdf.exe' } else { 'tinypdf' }
+          ./scripts/package.ps1 -Binary "target/release/$name"
+          ./scripts/new-benchmark-pdf.ps1 -Output dist/fixture.pdf
+      - name: Check Windows portable package
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          Expand-Archive dist/TinyPDF-win-x64.zip dist/check
+          $report = & ./dist/check/TinyPDF-win-x64/tinypdf.exe --benchmark dist/fixture.pdf
+          if ($LASTEXITCODE -or ($report | ConvertFrom-Json).pages -ne 501) { throw 'Packaged PDF benchmark failed' }
+      - name: Build and test disk image
+        if: runner.os == 'macOS'
+        id: dmg
+        env:
+          APPLE_P12: ${{ secrets.APPLE_P12 }}
+          APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_TEAM: ${{ secrets.APPLE_TEAM }}
+          APPLE_APP_PASSWORD: ${{ secrets.APPLE_APP_PASSWORD }}
+        run: bash scripts/macos-release.sh
+      - uses: actions/upload-artifact@v4
+        if: runner.os == 'macOS'
+        with:
+          name: TinyPDF-mac-arm64
+          if-no-files-found: error
+          path: |
+            dist/*.dmg
+            dist/*.sha256
+            dist/report.json

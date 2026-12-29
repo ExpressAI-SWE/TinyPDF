@@ -117,6 +117,18 @@ try {
         if ($LASTEXITCODE -ne 0) { throw 'Could not make the packaged app executable.' }
     }
     if ($macTarget -and $IsMacOS) {
+        $icons = Join-Path $stage 'TinyPDF.iconset'
+        New-Item -ItemType Directory -Path $icons | Out-Null
+        foreach ($points in 16,32,128,256,512) {
+            foreach ($scale in 1,2) {
+                $pixels = $points * $scale
+                $suffix = if ($scale -eq 2) { '@2x' } else { '' }
+                & sips -z $pixels $pixels (Join-Path $root 'assets/tinypdf.png') --out (Join-Path $icons "icon_${points}x$points$suffix.png") | Out-Null
+                if ($LASTEXITCODE) { throw 'Icon resize failed.' }
+            }
+        }
+        & iconutil -c icns $icons -o (Join-Path $bundle 'Resources/TinyPDF.icns')
+        if ($LASTEXITCODE) { throw 'Icon conversion failed.' }
         & codesign --force --sign - $stagedLibrary
         if ($LASTEXITCODE -ne 0) { throw 'Could not sign the macOS PDFium library.' }
         & codesign --force --sign - (Join-Path $payload 'TinyPDF.app')

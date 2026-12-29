@@ -453,6 +453,8 @@ impl Pdfium {
                 directory.join("../lib/tinypdf").join(name),
             ]);
         }
+        #[cfg(all(test, any(windows, target_os = "macos")))]
+        candidates.push(PathBuf::from(env!("TINYPDF_TEST_LIBRARY")));
         let path = candidates.into_iter().find(|candidate| candidate.is_file())
             .ok_or_else(|| PdfError::Library(format!(
                 "Could not find {name}. Extract the full TinyPDF archive or rebuild TinyPDF, then reopen the app. If you set PDFIUM_LIBRARY_PATH, check that it points to the PDFium library for your system."
@@ -2061,6 +2063,17 @@ mod tests {
         assert_ne!(pdf.native.borrow().handle.raw, original);
         assert_eq!(pdf.page_count(), 2);
         assert_eq!(pdf.page_size(0).unwrap(), (200.0, 120.0));
+        #[cfg(target_os = "macos")]
+        {
+            let mut image = vec![0; 1000 * 600 * 4];
+            pdf.render_rgba(0, 1000, 600, 0, &mut image, || false)
+                .unwrap();
+            let text = crate::macos::recognize(&image, 1000, 600).unwrap();
+            assert!(
+                text.to_lowercase().contains("reader"),
+                "Vision returned {text:?}"
+            );
+        }
         assert_eq!(pdf.page_size(1).unwrap(), (120.0, 200.0));
         assert_eq!(
             pdf.metadata(),

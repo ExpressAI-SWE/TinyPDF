@@ -134,3 +134,7 @@ int tp_print(void *port, uint32_t pages, const char *title) {
         return view.failed || !op ? -1 : ok;
     }
 }
+
+void tp_theme(bool dark) {
+    NSApp.appearance = [NSAppearance appearanceNamed:dark ? NSAppearanceNameDarkAqua : NSAppearanceNameAqua];
+}
