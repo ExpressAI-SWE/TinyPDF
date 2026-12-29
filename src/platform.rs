@@ -1,3 +1,5 @@
+#[cfg(target_os = "macos")]
+pub use crate::macos::PrintJob;
 /// Match the native caption to the reader theme on Windows versions supporting caption colors.
 #[cfg(windows)]
 pub fn set_caption_theme(window: &slint::Window, dark: bool) {

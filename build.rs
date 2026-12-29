@@ -6,6 +6,29 @@ fn main() {
     }
     #[cfg(target_os = "macos")]
     stage_pdfium();
+    #[cfg(target_os = "macos")]
+    {
+        println!("cargo:rerun-if-changed=src/macos.m");
+        let obj = std::path::PathBuf::from(std::env::var_os("OUT_DIR").unwrap()).join("macos.o");
+        assert!(
+            std::process::Command::new("clang")
+                .args(["-fobjc-arc", "-fmodules", "-c", "src/macos.m", "-o"])
+                .arg(&obj)
+                .status()
+                .unwrap()
+                .success()
+        );
+        println!("cargo:rustc-link-arg={}", obj.display());
+        for framework in [
+            "AppKit",
+            "Vision",
+            "AVFoundation",
+            "CoreGraphics",
+            "Foundation",
+        ] {
+            println!("cargo:rustc-link-lib=framework={framework}");
+        }
+    }
     slint_build::compile_with_config(
         "ui/main.slint",
         slint_build::CompilerConfiguration::new().with_edition((1, 19)),

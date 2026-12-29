@@ -55,14 +55,14 @@ pub enum Command {
     Gesture(TabId, usize, u8, Gesture),
     Copy(TabId),
     PageText(TabId, usize),
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     Speak(TabId, usize),
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     StopSpeech,
     Recognize(TabId, usize, u8, Option<(Point, Point)>),
     Undo(TabId, bool),
     Save(TabId, PathBuf),
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     Print(TabId, crate::platform::PrintJob, String, u8),
     Stop,
 }
@@ -134,7 +134,7 @@ impl Worker {
                 let mut documents: HashMap<TabId, OpenDocument<'_>> = HashMap::new();
                 let mut active = 0;
                 let mut inactive_to_trim = None;
-                #[cfg(windows)]
+                #[cfg(any(windows, target_os = "macos"))]
                 let mut speech = None;
                 let mut generation = 0;
                 let mut rasters = VecDeque::new();
@@ -159,7 +159,7 @@ impl Worker {
                         if matches!(command, Command::Stop) {
                             return;
                         }
-                        #[cfg(windows)]
+                        #[cfg(any(windows, target_os = "macos"))]
                         match command {
                             Command::Speak(tab, page) => {
                                 if let Some(document) = documents.get(&tab) {
@@ -405,9 +405,9 @@ fn process<'a>(
         | Command::Recognize(id, ..)
         | Command::Undo(id, ..)
         | Command::Save(id, ..) => *id,
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "macos"))]
         Command::Print(id, ..) => *id,
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "macos"))]
         Command::Speak(..) | Command::StopSpeech => return,
         Command::Stop => return,
     };
@@ -505,7 +505,7 @@ fn process<'a>(
             }
             Ok(())
         }
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "macos"))]
         Command::Print(_, job, title, rotation) => {
             let message = match job.print(&tab.document, &title, rotation) {
                 Ok(()) => "Sent to printer.".into(),
@@ -786,13 +786,14 @@ fn bounds(parts: &[Rect]) -> Option<Rect> {
         bottom: bounds.bottom.min(rect.bottom),
     }))
 }
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 fn recognize(
     document: &Document<'_>,
     page: u32,
     rotation: u8,
     selection: Option<(Point, Point)>,
 ) -> Result<String, String> {
+    #[cfg(windows)]
     use windows::{
         Graphics::Imaging::{BitmapPixelFormat, SoftwareBitmap},
         Media::Ocr::OcrEngine,
@@ -804,15 +805,20 @@ fn recognize(
         return Err("This PDF restricts text extraction.".into());
     }
     // OCR runs only on explicit request, on the document worker.
+    #[cfg(windows)]
     unsafe { RoInitialize(RO_INIT_MULTITHREADED) }.map_err(|error| error.to_string())?;
     let result = (|| -> Result<String, Box<dyn std::error::Error>> {
+        #[cfg(windows)]
         let engine = OcrEngine::TryCreateFromUserProfileLanguages()
             .map_err(|_| "Install a Windows OCR language for your preferred language.")?;
         let (mut width, mut height) = document.page_size(page)?;
         if rotation % 2 != 0 {
             std::mem::swap(&mut width, &mut height);
         }
+        #[cfg(windows)]
         let cap = OcrEngine::MaxImageDimension()?.min(2400) as f32;
+        #[cfg(target_os = "macos")]
+        let cap = 2400.;
         let scale = cap / width.max(height);
         let full_width = (width * scale).round().max(1.) as u32;
         let full_height = (height * scale).round().max(1.) as u32;
@@ -837,29 +843,41 @@ fn recognize(
         };
         let mut rgba = vec![0; (width * height * 4) as usize];
         document.render_region_rgba(page, region, rotation, &mut rgba, || false)?;
-        // Grayscale keeps the WinRT input compact and avoids channel-order conversion.
-        let gray: Vec<_> = rgba
-            .chunks_exact(4)
-            .map(|pixel| {
-                ((u16::from(pixel[0]) * 77 + u16::from(pixel[1]) * 150 + u16::from(pixel[2]) * 29)
-                    >> 8) as u8
-            })
-            .collect();
-        let writer = DataWriter::new()?;
-        writer.WriteBytes(&gray)?;
-        let bitmap = SoftwareBitmap::CreateCopyFromBuffer(
-            &writer.DetachBuffer()?,
-            BitmapPixelFormat::Gray8,
-            width as i32,
-            height as i32,
-        )?;
-        Ok(engine.RecognizeAsync(&bitmap)?.join()?.Text()?.to_string())
+        #[cfg(target_os = "macos")]
+        {
+            crate::macos::recognize(&rgba, width, height)
+        }
+        #[cfg(windows)]
+        {
+            // Grayscale keeps the WinRT input compact and avoids channel-order conversion.
+            let gray: Vec<_> = rgba
+                .chunks_exact(4)
+                .map(|pixel| {
+                    ((u16::from(pixel[0]) * 77
+                        + u16::from(pixel[1]) * 150
+                        + u16::from(pixel[2]) * 29)
+                        >> 8) as u8
+                })
+                .collect();
+            let writer = DataWriter::new()?;
+            writer.WriteBytes(&gray)?;
+            let bitmap = SoftwareBitmap::CreateCopyFromBuffer(
+                &writer.DetachBuffer()?,
+                BitmapPixelFormat::Gray8,
+                width as i32,
+                height as i32,
+            )?;
+            Ok(engine.RecognizeAsync(&bitmap)?.join()?.Text()?.to_string())
+        }
     })();
-    unsafe { RoUninitialize() };
+    #[cfg(windows)]
+    unsafe {
+        RoUninitialize()
+    };
     result.map_err(|error| error.to_string())
 }
 
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "macos")))]
 fn recognize(_: &Document<'_>, _: u32, _: u8, _: Option<(Point, Point)>) -> Result<String, String> {
     Err("Image text extraction is available on Windows.".into())
 }
@@ -907,15 +925,15 @@ impl Drop for Speech {
     }
 }
 
-#[cfg(windows)]
+#[cfg(target_os = "macos")]
+use crate::macos::Speech;
+#[cfg(any(windows, target_os = "macos"))]
 fn speak(voice: &mut Option<Speech>, text: &str) -> Result<(), String> {
     if text.trim().is_empty() {
         return Err("No selectable text was found. Use OCR for scanned pages.".into());
     }
     if voice.is_none() {
-        *voice = Some(
-            Speech::new().map_err(|error| format!("Windows speech could not start: {error}"))?,
-        );
+        *voice = Some(Speech::new().map_err(|error| format!("Speech could not start: {error}"))?);
     }
     voice
         .as_ref()

@@ -429,7 +429,13 @@ impl Pdfium {
             "libpdfium.so"
         };
         let mut candidates = Vec::new();
-        if let Some(path) = env::var_os("PDFIUM_LIBRARY_PATH") {
+        if cfg!(target_os = "macos")
+            && let Ok(exe) = env::current_exe()
+            && let Some(dir) = exe.parent()
+            && dir.ends_with("Contents/MacOS")
+        {
+            candidates.push(dir.join("../Frameworks").join(name));
+        } else if let Some(path) = env::var_os("PDFIUM_LIBRARY_PATH") {
             let path = PathBuf::from(path);
             if !path.is_absolute() {
                 return Err(PdfError::Library(

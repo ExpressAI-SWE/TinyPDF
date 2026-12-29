@@ -49,7 +49,7 @@ pub fn run(
     show_timing: Option<Instant>,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let ui = MainWindow::new()?;
-    ui.set_ocr_available(cfg!(windows));
+    ui.set_ocr_available(cfg!(any(windows, target_os = "macos")));
     let worker = Worker::start()?;
     let path = crate::storage::path();
     let settings = Settings::load(&path);
@@ -244,10 +244,12 @@ pub fn run(
             app.open(ui, paths);
         }
     });
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     Timer::single_shot(Duration::from_millis(50), || {
         with_ui(|app, ui| crate::platform::set_caption_theme(ui.window(), app.settings.dark));
     });
+    #[cfg(target_os = "macos")]
+    crate::macos::install_open_handler();
     let result = ui.run();
     if let Some(mut app) = APP.with(|state| state.take()) {
         if !app.leaving {
@@ -459,7 +461,7 @@ impl App {
         }
         self.drag = None;
         if self.active != Some(index) {
-            #[cfg(windows)]
+            #[cfg(any(windows, target_os = "macos"))]
             self.worker.send(Command::StopSpeech);
             // Drawing tools apply only to the tab on which they were activated.
             self.tool = "select".into();
@@ -531,7 +533,7 @@ impl App {
             ui.set_search_open(tab.search.open);
             ui.set_search_text(tab.search.query.as_str().into());
             self.search_status(ui);
-            ui.set_print_available(cfg!(windows) && tab.opened);
+            ui.set_print_available(cfg!(any(windows, target_os = "macos")) && tab.opened);
         } else {
             ui.set_document_open(false);
             ui.set_active_tab(-1);
@@ -582,7 +584,7 @@ impl App {
             self.settings.record(tab.path, tab.reading);
         }
         self.worker.send(Command::Close(tab.id));
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "macos"))]
         if self.active == Some(index) {
             self.worker.send(Command::StopSpeech);
         }
@@ -760,5 +762,14 @@ mod tests {
                 })
                 .is_none()
         );
+    }
+}
+
+#[cfg(target_os = "macos")]
+pub fn finder_open(path: PathBuf) {
+    if is_pdf(&path) {
+        let _ = slint::invoke_from_event_loop(move || {
+            with_ui(|app, ui| app.open(ui, vec![path]));
+        });
     }
 }

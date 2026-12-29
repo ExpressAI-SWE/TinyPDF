@@ -2,6 +2,8 @@
 
 mod app;
 mod layout;
+#[cfg(target_os = "macos")]
+mod macos;
 mod pdf;
 mod platform;
 mod storage;
