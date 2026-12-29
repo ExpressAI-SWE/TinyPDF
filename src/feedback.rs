@@ -127,7 +127,7 @@ impl App {
                         self.tiles.set_row_data(index, tile);
                         #[cfg(target_os = "macos")]
                         if std::env::var_os("TINYPDF_SMOKE").is_some() {
-                            eprintln!("tile_ready={}", key.tab);
+                            eprintln!("tile_ready={} tab={}", std::process::id(), key.tab);
                         }
                         if let Some(started) = self.show_timing.take() {
                             eprintln!(

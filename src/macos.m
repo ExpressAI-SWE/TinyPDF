@@ -142,5 +142,12 @@ int tp_print(void *port, uint32_t pages, const char *title) {
 }
 
 void tp_theme(bool dark) {
+    // Let the existing Slint close handler protect unsaved annotations on Command-Q.
+    for (NSMenuItem *item in NSApp.mainMenu.itemArray.firstObject.submenu.itemArray) {
+        if (item.action == @selector(terminate:)) {
+            item.target = NSApp.mainWindow;
+            item.action = @selector(performClose:);
+        }
+    }
     NSApp.appearance = [NSAppearance appearanceNamed:dark ? NSAppearanceNameDarkAqua : NSAppearanceNameAqua];
 }

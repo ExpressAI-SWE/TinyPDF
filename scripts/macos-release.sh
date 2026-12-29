@@ -70,12 +70,19 @@ codesign --verify --deep --strict "$app"
 test "$(plutil -extract pages raw report.json)" = 501
 cp fixture.pdf "Second file.pdf"
 log="$RUNNER_TEMP/launch.log"
-TINYPDF_SMOKE=1 "$bin" --timing "$PWD/fixture.pdf" >"$log" 2>&1 &
-pid=$!
+# Start via Launch Services with a cold Finder open, then reuse the same process.
+open -n -a "$app" --env TINYPDF_SMOKE=1 --stderr "$log" "$PWD/fixture.pdf"
+for i in {1..60}; do
+    if grep -q '^tile_ready=' "$log" 2>/dev/null; then break; fi
+    sleep 1
+done
+pid=$(awk -F'[= ]' '/^tile_ready=/{print $2; exit}' "$log")
+[[ "$pid" =~ ^[0-9]+$ ]] || { cat "$log"; exit 1; }
+ps -p "$pid" -o command= | grep -F "$bin"
 wait_tiles() {
     for i in {1..60}; do
         kill -0 "$pid" || { cat "$log"; exit 1; }
-        if [[ $(grep '^tile_ready=' "$log" | sort -u | wc -l) -ge "$1" ]]; then return; fi
+        if [[ $(grep "^tile_ready=$pid " "$log" | sort -u | wc -l) -ge "$1" ]]; then return; fi
         sleep 1
     done
     cat "$log"
@@ -85,7 +92,7 @@ wait_tiles 1
 open -a "$app" "$PWD/Second file.pdf"
 wait_tiles 2
 kill "$pid"
-grep first_tile_ms "$log"
+sort -u "$log" | grep "^tile_ready=$pid "
 shasum -a 256 "$dmg" > "$dmg.sha256"
 shasum -a 256 -c "$dmg.sha256"
 echo "signed=$signed" >> "$GITHUB_OUTPUT"

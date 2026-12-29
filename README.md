@@ -2,6 +2,10 @@
 
 TinyPDF is a native desktop PDF reader built with Rust, Slint and PDFium. It renders locally using Slint’s software backend and needs no GPU graphics API.
 
+## Apple Silicon preview
+
+See [macOS installation, feature comparison and release checks](MACOS.md). The DMG includes PDFium and uses AppKit printing, Vision OCR and AVFoundation speech. Check the release notes for signing status before installation.
+
 ## Build and run on Windows x64
 
 Use PowerShell 7, the Rust MSVC toolchain, and the Visual Studio C++ build tools. Cargo verifies and stages the pinned PDFium DLL on Windows. The first build downloads the archive when it is missing. For an offline build, place the pinned `pdfium-win-x64.tgz` in `target/pdfium-download/` and make the locked Rust dependencies available locally.

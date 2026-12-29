@@ -18,7 +18,9 @@ slint::include_modules!();
 
 fn main() -> std::process::ExitCode {
     let started = Instant::now();
-    let mut args = std::env::args_os().skip(1);
+    let mut args = std::env::args_os()
+        .skip(1)
+        .filter(|arg| !cfg!(target_os = "macos") || !arg.to_string_lossy().starts_with("-psn_"));
     let first = args.next();
     let result = match first.as_deref().and_then(|arg| arg.to_str()) {
         Some("--benchmark") => match args.next() {
