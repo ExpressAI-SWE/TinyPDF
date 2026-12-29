@@ -4,6 +4,8 @@ fn main() {
         stage_pdfium();
         embed_windows_icon();
     }
+    #[cfg(target_os = "macos")]
+    stage_pdfium();
     slint_build::compile_with_config(
         "ui/main.slint",
         slint_build::CompilerConfiguration::new().with_edition((1, 19)),
@@ -11,11 +13,13 @@ fn main() {
     .expect("compile TinyPDF UI");
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 fn stage_pdfium() {
     use std::{env, fs, path::PathBuf, process::Command};
 
     let platform = match env::var("CARGO_CFG_TARGET_ARCH").as_deref() {
+        Ok("aarch64") if cfg!(target_os = "macos") => "mac-arm64",
+        Ok("x86_64") if cfg!(target_os = "macos") => "mac-x64",
         Ok("x86_64") => "win-x64",
         Ok("aarch64") => "win-arm64",
         _ => panic!("TinyPDF supports Windows x64 and ARM64."),
@@ -30,8 +34,13 @@ fn stage_pdfium() {
     // Cargo's OUT_DIR is under <profile>/build/<package>/out.
     let out = PathBuf::from(env::var_os("OUT_DIR").unwrap());
     let profile = out.ancestors().nth(3).expect("Cargo profile directory");
-    let runtime = profile.join("pdfium.dll");
-    let test_runtime = profile.join("deps/pdfium.dll");
+    let name = if cfg!(windows) {
+        "pdfium.dll"
+    } else {
+        "libpdfium.dylib"
+    };
+    let runtime = profile.join(name);
+    let test_runtime = profile.join("deps").join(name);
     println!("cargo:rerun-if-env-changed=TINYPDF_PDFIUM_ARCHIVE");
     for path in [&script, &archive, &runtime, &test_runtime] {
         println!("cargo:rerun-if-changed={}", path.display());
@@ -47,7 +56,7 @@ fn stage_pdfium() {
     }
     let output = prepare
         .output()
-        .expect("PowerShell 7 (pwsh) is required to prepare the Windows PDFium runtime");
+        .expect("PowerShell 7 (pwsh) is required to prepare the PDFium runtime");
     assert!(
         output.status.success(),
         "Could not prepare PDFium: {}",

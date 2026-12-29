@@ -2028,7 +2028,7 @@ mod tests {
 
     #[test]
     #[cfg_attr(
-        not(windows),
+        not(any(windows, target_os = "macos")),
         ignore = "requires bundled PDFium or PDFIUM_LIBRARY_PATH"
     )]
     fn pdfium_renders_selects_searches_and_reopens_embedded_annotations() {
