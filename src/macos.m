@@ -112,9 +112,9 @@ bool tp_ocr(const uint8_t *data, uint32_t w, uint32_t h, void *lines) {
 }
 @end
 
-int tp_print(void *port, uint32_t pages, const char *title) {
+static int printPages(void *port, uint32_t pages, const char *title, NSPrintInfo *settings) {
     @autoreleasepool {
-        NSPrintInfo *info = [NSPrintInfo.sharedPrintInfo copy];
+        NSPrintInfo *info = [settings ?: NSPrintInfo.sharedPrintInfo copy];
         info.horizontalPagination = NSFitPagination;
         info.verticalPagination = NSFitPagination;
         info.horizontallyCentered = YES;
@@ -129,10 +129,16 @@ int tp_print(void *port, uint32_t pages, const char *title) {
         op.canSpawnSeparateThread = NO;
         op.printPanel.options |= NSPrintPanelShowsPageRange | NSPrintPanelShowsOrientation |
                                  NSPrintPanelShowsScaling | NSPrintPanelShowsPreview;
+        op.showsPrintPanel = settings == nil;
+        op.showsProgressPanel = settings == nil;
         BOOL ok = [op runOperation];
         view.port = NULL;
         return view.failed || !op ? -1 : ok;
     }
+}
+
+int tp_print(void *port, uint32_t pages, const char *title) {
+    return printPages(port, pages, title, nil);
 }
 
 void tp_theme(bool dark) {

@@ -4329,7 +4329,7 @@ dependencies = [
 
 [[package]]
 name = "tinypdf"
-version = "0.1.0"
+version = "1.0.1-mac.1"
 dependencies = [
  "arboard",
  "cc",

@@ -54,9 +54,13 @@ fn stage_pdfium() {
         .as_ref()
         .map(|path| root.join(path))
         .unwrap_or_else(|| root.join(format!("target/pdfium-download/pdfium-{platform}.tgz")));
-    // Cargo's OUT_DIR is under <profile>/build/<package>/out.
+    // Cargo versions differ in how many package directories follow build/.
     let out = PathBuf::from(env::var_os("OUT_DIR").unwrap());
-    let profile = out.ancestors().nth(3).expect("Cargo profile directory");
+    let profile = out
+        .ancestors()
+        .find(|dir| dir.ends_with("build"))
+        .and_then(std::path::Path::parent)
+        .expect("Cargo profile directory");
     let name = if cfg!(windows) {
         "pdfium.dll"
     } else {
@@ -64,8 +68,9 @@ fn stage_pdfium() {
     };
     let runtime = profile.join(name);
     let test_runtime = profile.join("deps").join(name);
+    let local_runtime = out.join(name);
     println!("cargo:rerun-if-env-changed=TINYPDF_PDFIUM_ARCHIVE");
-    for path in [&script, &archive, &runtime, &test_runtime] {
+    for path in [&script, &archive, &runtime, &test_runtime, &local_runtime] {
         println!("cargo:rerun-if-changed={}", path.display());
     }
 
@@ -86,9 +91,8 @@ fn stage_pdfium() {
         String::from_utf8_lossy(&output.stderr)
     );
     let source = PathBuf::from(String::from_utf8_lossy(&output.stdout).trim());
-    println!("cargo:rustc-env=TINYPDF_TEST_LIBRARY={}", source.display());
     let bytes = fs::read(&source).expect("read prepared PDFium runtime");
-    for path in [runtime, test_runtime] {
+    for path in [runtime, test_runtime, local_runtime] {
         if fs::read(&path)
             .as_deref()
             .is_ok_and(|current| current == bytes)

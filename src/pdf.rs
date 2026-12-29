@@ -454,7 +454,7 @@ impl Pdfium {
             ]);
         }
         #[cfg(all(test, any(windows, target_os = "macos")))]
-        candidates.push(PathBuf::from(env!("TINYPDF_TEST_LIBRARY")));
+        candidates.push(PathBuf::from(env!("OUT_DIR")).join(name));
         let path = candidates.into_iter().find(|candidate| candidate.is_file())
             .ok_or_else(|| PdfError::Library(format!(
                 "Could not find {name}. Extract the full TinyPDF archive or rebuild TinyPDF, then reopen the app. If you set PDFIUM_LIBRARY_PATH, check that it points to the PDFium library for your system."

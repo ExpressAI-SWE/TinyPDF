@@ -25,6 +25,14 @@ jobs:
         with:
           cache-on-failure: true
       - run: cargo fmt --check
+      - name: Test AppKit page ranges and speech
+        timeout-minutes: 3
+        id: native
+        continue-on-error: true
+        if: runner.os == 'macOS'
+        run: |
+          clang -fobjc-arc -fmodules tests/macos.m -framework AppKit -framework AVFoundation -framework Vision -framework CoreGraphics -o "$RUNNER_TEMP/native-test"
+          "$RUNNER_TEMP/native-test"
       - run: cargo test --locked
       - run: cargo clippy --locked --all-targets
       - run: cargo build --locked --release
@@ -51,6 +59,8 @@ jobs:
           APPLE_TEAM: ${{ secrets.APPLE_TEAM }}
           APPLE_APP_PASSWORD: ${{ secrets.APPLE_APP_PASSWORD }}
         run: bash scripts/macos-release.sh
+      - if: steps.native.outcome == 'failure'
+        run: exit 1
       - uses: actions/upload-artifact@v4
         if: runner.os == 'macOS'
         with:
